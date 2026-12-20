@@ -210,7 +210,8 @@ void CTiledShadingStage::Execute()
 		m_passCullingShading.SetConstant(sunColorName, m_pRenderView->GetSunLightColor());
 
 		static CCryNameR ssdoParamsName("SSDOParams");
-		Vec4 ssdoParams(CRenderer::CV_r_ssdoAmountDirect, CRenderer::CV_r_ssdoAmountAmbient, CRenderer::CV_r_ssdoAmountReflection, 0);
+		const Vec3 ssdoAmounts = m_graphicsPipeline.GetStage<CScreenSpaceObscuranceStage>()->GetAmounts();
+		Vec4 ssdoParams(ssdoAmounts.x, ssdoAmounts.y, ssdoAmounts.z, 0);
 #if defined(FEATURE_SVO_GI)
 		if (CSvoRenderer::GetInstance()->IsActive())
 			ssdoParams *= CSvoRenderer::GetInstance()->GetSsaoAmount();

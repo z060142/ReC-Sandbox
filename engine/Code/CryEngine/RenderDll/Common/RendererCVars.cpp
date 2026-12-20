@@ -409,6 +409,29 @@ float CRendererCVars::CV_r_ssdoRadiusMax;
 float CRendererCVars::CV_r_ssdoAmountDirect;
 float CRendererCVars::CV_r_ssdoAmountAmbient;
 float CRendererCVars::CV_r_ssdoAmountReflection;
+int CRendererCVars::CV_r_ssdoMethod;
+int CRendererCVars::CV_r_ssdoDebug;
+int CRendererCVars::CV_r_ssdoCTQuality;
+int CRendererCVars::CV_r_ssdoCTRays;
+int CRendererCVars::CV_r_ssdoCTPattern;
+int CRendererCVars::CV_r_ssdoCTOverlap;
+int CRendererCVars::CV_r_ssdoCTTemporal;
+int CRendererCVars::CV_r_ssdoCTTemporalFrames;
+float CRendererCVars::CV_r_ssdoCTDetail;
+float CRendererCVars::CV_r_ssdoCTRadius;
+float CRendererCVars::CV_r_ssdoCTMaxScreenRadius;
+int CRendererCVars::CV_r_ssdoCTWideDepth;
+int CRendererCVars::CV_r_ssdoCTWideDepthResolution;
+float CRendererCVars::CV_r_ssdoCTWideDepthNearDistance;
+float CRendererCVars::CV_r_ssdoCTWideDepthFarDistance;
+float CRendererCVars::CV_r_ssdoCTBackfaceBoost;
+float CRendererCVars::CV_r_ssdoCTAmountDirect;
+float CRendererCVars::CV_r_ssdoCTAmountReflection;
+float CRendererCVars::CV_r_ssdoRefThickness;
+int CRendererCVars::CV_r_ssdoRefFrames;
+int CRendererCVars::CV_r_ssdoCTVoxelHandoff;
+int CRendererCVars::CV_r_ssdoCTVoxelHandoffBounce;
+int CRendererCVars::CV_r_ssdoCTVoxelHandoffCarve;
 
 int CRendererCVars::CV_r_LPV;
 int CRendererCVars::CV_r_LPVGridSize;
@@ -2227,9 +2250,101 @@ void CRendererCVars::InitCVars()
 	REGISTER_CVAR3("r_ssdoRadius", CV_r_ssdoRadius, 1.2f, VF_NULL, "SSDO radius");
 	REGISTER_CVAR3("r_ssdoRadiusMin", CV_r_ssdoRadiusMin, 0.04f, VF_NULL, "Min clamped SSDO radius");
 	REGISTER_CVAR3("r_ssdoRadiusMax", CV_r_ssdoRadiusMax, 0.20f, VF_NULL, "Max clamped SSDO radius");
-	REGISTER_CVAR3("r_ssdoAmountDirect", CV_r_ssdoAmountDirect, 2.0f, VF_NULL, "Strength of occlusion applied to light sources");
+	REGISTER_CVAR3("r_ssdoAmountDirect", CV_r_ssdoAmountDirect, 2.0f, VF_NULL, "Strength of occlusion applied to light sources (r_ssdoMethod 0)");
 	REGISTER_CVAR3("r_ssdoAmountAmbient", CV_r_ssdoAmountAmbient, 1.0f, VF_NULL, "Strength of occlusion applied to probe irradiance");
-	REGISTER_CVAR3("r_ssdoAmountReflection", CV_r_ssdoAmountReflection, 1.5f, VF_NULL, "Strength of occlusion applied to probe specular");
+	REGISTER_CVAR3("r_ssdoAmountReflection", CV_r_ssdoAmountReflection, 1.5f, VF_NULL, "Strength of occlusion applied to probe specular (r_ssdoMethod 0)");
+	REGISTER_CVAR3("r_ssdoMethod", CV_r_ssdoMethod, 0, VF_NULL,
+	               "Selects how the directional occlusion is computed (requires r_ssdo)\n"
+	               "0 - SSDO\n"
+	               "1 - CORTAO: circular occluders traced with a ray mask\n"
+	               "2 - CORTDO: analytic occluders of SSDO, with the ray mask of CORTAO resolving their overlap\n"
+	               "3 - Reference: brute force ray marching accumulated over frames (measurements only, needs AA disabled)");
+	REGISTER_CVAR3("r_ssdoDebug", CV_r_ssdoDebug, 0, VF_NULL,
+	               "Replaces the final image with the directional occlusion buffer\n"
+	               "1 - Visibility as applied to the ambient lighting\n"
+	               "2 - Occlusion direction\n"
+	               "3/4/5 - World position: high, middle and low byte of a 24 bit fixed point value (4096 m range)\n"
+	               "6 - World space normal as stored in the GBuffer\n"
+	               "9 - Constant 0.5 (calibration)\n"
+	               "10 - Sky visibility of the voxel GI (e_svoTI_IntegrationMode 0), as it multiplies the ambient lighting\n"
+	               "11 - The same at half the brightness (the voxel GI outputs more than 1 in places)\n"
+	               "12/13 - Near and far layer of r_ssdoCTWideDepth stretched over the screen: depth, 16 m is white, red where empty\n"
+	               "14 - Depth of the screen on the same scale\n"
+	               "15/16 - The layers as the sampling looks them up at the positions of the screen, has to match 14");
+	REGISTER_CVAR3("r_ssdoCTQuality", CV_r_ssdoCTQuality, 2, VF_NULL,
+	               "Samples per pixel for r_ssdoMethod 1 and 2\n"
+	               "0 - 8 samples\n"
+	               "1 - 12 samples\n"
+	               "2 - 16 samples\n"
+	               "3 - 24 samples\n"
+	               "4 - 32 samples");
+	REGISTER_CVAR3("r_ssdoCTRays", CV_r_ssdoCTRays, 32, VF_NULL, "Rays in the mask resolving occluder overlap for r_ssdoMethod 2 [16/32/64]");
+	REGISTER_CVAR3("r_ssdoCTPattern", CV_r_ssdoCTPattern, 2, VF_NULL,
+	               "Interleaved sampling pattern for r_ssdoMethod 1 and 2\n"
+	               "0 - Automatic (4x4 with r_ssdoCTTemporal, otherwise 16x16)\n"
+	               "1 - 4x4 pattern with one filter pass\n"
+	               "2 - 16x16 pattern with two filter passes");
+	REGISTER_CVAR3("r_ssdoCTOverlap", CV_r_ssdoCTOverlap, 2, VF_NULL,
+	               "How r_ssdoMethod 2 resolves overlapping occluders\n"
+	               "0 - Not at all (sum of the analytic occluders)\n"
+	               "1 - Per occluder: only the fraction of rays not blocked by closer occluders counts\n"
+	               "2 - Globally: the sum is scaled by blocked rays / sum of rays blocked per occluder");
+	REGISTER_CVAR3("r_ssdoCTTemporal", CV_r_ssdoCTTemporal, 1, VF_NULL,
+	               "Accumulates r_ssdoMethod 1 and 2 over frames the way the temporal AA of the engine does: reprojected with\n"
+	               "the camera and the velocity of moving objects, the history clipped to what the current frame allows.\n"
+	               "For the modes without jitter: with SMAA 2TX and TSAA the anti aliasing of the engine resolves the\n"
+	               "occlusion itself and this turns itself off\n"
+	               "Usage: r_ssdoCTTemporal [0/1]");
+	REGISTER_CVAR3("r_ssdoCTTemporalFrames", CV_r_ssdoCTTemporalFrames, 8, VF_NULL,
+	               "Length of the temporal accumulation in frames [1..64]. Longer is smoother, but reacts slower to moving objects");
+	REGISTER_CVAR3("r_ssdoCTDetail", CV_r_ssdoCTDetail, 2.0f, VF_NULL,
+	               "Occlusion of the detail in normal maps for r_ssdoMethod 2: a surface whose shading normal is tilted\n"
+	               "against the geometry sees less of the hemisphere, the geometry itself covers the rest.\n"
+	               "1 is the analytic amount, 0 turns it off, 3 is about what the native SSDO shows");
+	REGISTER_CVAR3("r_ssdoCTRadius", CV_r_ssdoCTRadius, 1.5f, VF_NULL, "World space radius in meters for r_ssdoMethod 1 to 3");
+	REGISTER_CVAR3("r_ssdoCTMaxScreenRadius", CV_r_ssdoCTMaxScreenRadius, 0.3f, VF_NULL,
+	               "Max radius on screen as a fraction of the screen height for r_ssdoMethod 1 to 3 [0.01..2].\n"
+	               "Close to the camera this is what limits the radius, not r_ssdoCTRadius: occlusion from further away\n"
+	               "than the limit allows disappears when getting closer. Values above 0.4 need r_ssdoCTWideDepth,\n"
+	               "whose near layer grows with the limit.");
+	REGISTER_CVAR3("r_ssdoCTWideDepth", CV_r_ssdoCTWideDepth, 0, VF_NULL,
+	               "Depth around the screen for r_ssdoMethod 1 and 2, so that occluders outside of the picture count as well.\n"
+	               "Drawn from the camera with a wider field of view, as far as the distances below. Needs a sun with shadows.\n"
+	               "0: off\n"
+	               "1: near layer, twice the extent of the screen\n"
+	               "2: near layer and a far layer with 1.25 times the extent of the screen");
+	REGISTER_CVAR3("r_ssdoCTWideDepthResolution", CV_r_ssdoCTWideDepthResolution, 1024, VF_NULL,
+	               "Resolution of each layer of r_ssdoCTWideDepth");
+	REGISTER_CVAR3("r_ssdoCTWideDepthNearDistance", CV_r_ssdoCTWideDepthNearDistance, 0.0f, VF_NULL,
+	               "How far the near layer of r_ssdoCTWideDepth draws, in meters.\n"
+	               "0: from where the far layer alone covers all samples, about 10 times r_ssdoCTRadius");
+	REGISTER_CVAR3("r_ssdoCTWideDepthFarDistance", CV_r_ssdoCTWideDepthFarDistance, 0.0f, VF_NULL,
+	               "How far the far layer of r_ssdoCTWideDepth draws, in meters.\n"
+	               "0: four times the distance of the near layer");
+	REGISTER_CVAR3("r_ssdoCTAmountDirect", CV_r_ssdoCTAmountDirect, 1.8f, VF_NULL, "Strength of occlusion applied to light sources for r_ssdoMethod 1 to 3");
+	REGISTER_CVAR3("r_ssdoCTAmountReflection", CV_r_ssdoCTAmountReflection, 1.8f, VF_NULL, "Strength of occlusion applied to probe specular for r_ssdoMethod 1 to 3");
+	REGISTER_CVAR3("r_ssdoCTBackfaceBoost", CV_r_ssdoCTBackfaceBoost, 0.5f, VF_NULL, "Enlarges back facing occluders to reduce light leaking through thin geometry [0..1]");
+	REGISTER_CVAR3("r_ssdoRefThickness", CV_r_ssdoRefThickness, 1.0f, VF_NULL, "Assumed thickness in meters of the surfaces in the depth buffer for r_ssdoMethod 3");
+	REGISTER_CVAR3("r_ssdoRefFrames", CV_r_ssdoRefFrames, 256, VF_NULL, "Number of frames r_ssdoMethod 3 accumulates (16 rays per frame)");
+	REGISTER_CVAR3("r_ssdoCTVoxelHandoff", CV_r_ssdoCTVoxelHandoff, 0, VF_NULL,
+	               "Experimental: the diffuse rays of the voxel GI (e_svoTI_*) take their first r_ssdoCTRadius meters from the\n"
+	               "ray mask of r_ssdoMethod 2 (needs r_ssdoCTRays 32)\n"
+	               "0 - Off: the voxel GI traces its rays from the surface on\n"
+	               "1 - Three states: a ray blocked by an occluder on screen is occluded; a ray whose first meters the depth\n"
+	               "    buffer shows to be free starts behind them; a ray into what the depth buffer can't see (off screen,\n"
+	               "    hidden behind a closer surface) is traced through the voxels from the surface on\n"
+	               "2 - Two states: like 1, but every ray that isn't blocked counts as free. Brighter, and closer to the truth\n"
+	               "    in the test scenes (the voxels overestimate occlusion), but within the radius it misses every occluder\n"
+	               "    the depth buffer can't see");
+	REGISTER_CVAR3("r_ssdoCTVoxelHandoffBounce", CV_r_ssdoCTVoxelHandoffBounce, 1, VF_NULL,
+	               "With r_ssdoCTVoxelHandoff and light bounces of the voxel GI (e_svoTI_IntegrationMode 1 and 2): a ray blocked by\n"
+	               "an occluder on screen brings the light of that occluder, taken from the last frame. 0 - Such rays are black");
+	REGISTER_CVAR3("r_ssdoCTVoxelHandoffCarve", CV_r_ssdoCTVoxelHandoffCarve, 0, VF_NULL,
+	               "The diffuse rays of the voxel GI ignore the voxels wherever the camera sees through the place: it is empty\n"
+	               "there, the voxels are only thicker than the geometry. Made for r_ssdoCTVoxelHandoff 1 or 2; without it the\n"
+	               "result is still far closer to the truth than the plain voxel GI, but too bright next to occluders.\n"
+	               "0 - Off\n"
+	               "1 - On");
 
 	REGISTER_CVAR3("r_LPV", CV_r_LPV, 0, VF_NULL,
 	               "Enables Light Propagation Volumes dynamic global illumination (sun only, single cascade).\n"

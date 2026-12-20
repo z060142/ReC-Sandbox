@@ -459,6 +459,15 @@ void CStandardGraphicsPipeline::Execute()
 		if (GetStage<CVolumetricCloudsStage>()->IsStageActive(m_renderingFlags))
 			GetStage<CVolumetricCloudsStage>()->ExecuteShadowGen();
 
+		// Height Map AO
+		if (GetStage<CHeightMapAOStage>()->IsStageActive(m_renderingFlags))
+			GetStage<CHeightMapAOStage>()->Execute();
+
+		// Screen Space Obscurance. In front of the voxel GI, whose rays can take their first meters from its
+		// ray masks (r_ssdoCTVoxelHandoff).
+		if (GetStage<CScreenSpaceObscuranceStage>()->IsStageActive(m_renderingFlags))
+			GetStage<CScreenSpaceObscuranceStage>()->Execute();
+
 		// SVOGI
 		{
 #if defined(FEATURE_SVO_GI)
@@ -482,14 +491,6 @@ void CStandardGraphicsPipeline::Execute()
 		// Screen Space Reflections
 		if (GetStage<CScreenSpaceReflectionsStage>()->IsStageActive(m_renderingFlags))
 			GetStage<CScreenSpaceReflectionsStage>()->Execute();
-
-		// Height Map AO
-		if (GetStage<CHeightMapAOStage>()->IsStageActive(m_renderingFlags))
-			GetStage<CHeightMapAOStage>()->Execute();
-
-		// Screen Space Obscurance
-		if (GetStage<CScreenSpaceObscuranceStage>()->IsStageActive(m_renderingFlags))
-			GetStage<CScreenSpaceObscuranceStage>()->Execute();
 
 		if (GetStage<CTiledShadingStage>()->IsStageActive(m_renderingFlags))
 			GetStage<CTiledLightVolumesStage>()->Execute();
@@ -627,6 +628,15 @@ void CStandardGraphicsPipeline::Execute()
 			UpdateRenderPasses();
 #endif
 
+			// r_ssdoDebug: the obscurance buffer follows the sub pixel jitter of the projection. Shown as it is, the whole
+			// picture is tugged around every frame, so with the jitter it goes in before the anti aliasing, which
+			// resolves it like the image itself. Without the jitter it replaces the final image untouched.
+			const bool bObscuranceDebugView = GetStage<CScreenSpaceObscuranceStage>()->IsDebugViewActive();
+			const bool bObscuranceDebugViewJittered = bObscuranceDebugView && !pRenderView->m_vProjMatrixSubPixoffset.IsZero();
+
+			if (bObscuranceDebugViewJittered)
+				GetStage<CScreenSpaceObscuranceStage>()->ExecuteDebugView(m_pipelineResources.m_pTexDisplayTargetDst);
+
 			// CRendererResources::s_ptexDisplayTarget -> CRenderOutput->m_pColorTarget (PostAA)
 			// Post effects disabled, copy diffuse to color target
 			if (GetStage<CPostEffectStage>()->IsStageActive(m_renderingFlags))
@@ -636,6 +646,9 @@ void CStandardGraphicsPipeline::Execute()
 
 			// CRenderOutput->m_pColorTarget
 			GetStage<CSceneForwardStage>()->ExecuteAfterPostProcessLDR();
+
+			if (bObscuranceDebugView && !bObscuranceDebugViewJittered)
+				GetStage<CScreenSpaceObscuranceStage>()->ExecuteDebugView(pRenderView->GetRenderOutput()->GetColorTarget());
 		}
 
 		if (GetStage<CSceneCustomStage>()->IsSelectionHighlightEnabled())

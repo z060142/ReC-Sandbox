@@ -59,6 +59,10 @@ public:
 
 	size_t GetAllocatedMemory();
 
+	// Projection of a ShadowMapFrustum::e_WideDepth frustum: the one of the camera, scaled by fWideDepthScale, with the
+	// clip planes of the frustum. The depth target stores the depth of this projection, not the linear one of the shadow maps.
+	static Matrix44A GetWideDepthProjection(const SRenderViewInfo& viewInfo, const ShadowMapFrustum& frustum);
+
 private:
 	struct SShadowConfig
 	{

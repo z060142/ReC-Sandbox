@@ -270,6 +270,7 @@ void CLightEntity::UpdateGSMLightSourceShadowFrustum(const SRenderingPassInfo& p
 	{
 		nNextLod += UpdateGSMLightSourceCachedShadowFrustum(nDynamicLodCount, nCachedLodCount, isHeightMapAOEnabled, fDistFromView, fRadiusLastLod, passInfo);
 		nNextLod += UpdateGSMLightSourceLPVRsmFrustum(nNextLod, nCachedLodCount + (isHeightMapAOEnabled ? 1 : 0), nLPVRsmCascades, passInfo);
+		nNextLod += UpdateGSMLightSourceWideDepthFrustum(nNextLod, passInfo);
 		nNextLod += UpdateGSMLightSourceNearestShadowFrustum(nNextLod, passInfo);
 	}
 
@@ -278,6 +279,13 @@ void CLightEntity::UpdateGSMLightSourceShadowFrustum(const SRenderingPassInfo& p
 	{
 		if (ShadowMapFrustum* pFr = m_pShadowMapInfo->pGSM[nLod])
 		{
+			// A wide depth view left over in a slot that isn't used anymore must not be drawn as a cascade of the sun
+			if (pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+			{
+				pFr->ClearUpdates(~0u);
+				pFr->ClearSamples(~0u);
+			}
+
 			pFr->m_eFrustumType = ShadowMapFrustum::e_GsmDynamic;
 			pFr->pShadowCacheData.reset();
 		}
@@ -526,6 +534,174 @@ int CLightEntity::UpdateGSMLightSourceLPVRsmFrustum(int nFrustumIndex, int nCach
 	return nInitialized;
 }
 
+// Depth around the view frustum of the camera for the occluder methods of r_ssdo (r_ssdoCTWideDepth): what their samples
+// find outside of the screen. The nearer something is to the camera the further its surroundings reach beyond the edge
+// of the screen, so the near layer covers twice the extent of the screen but only draws what is close, and the far
+// layer adds a quarter of the screen and draws further. The renderer builds the projections from the camera
+// (CShadowMapStage::GetWideDepthProjection), only the culling happens here.
+int CLightEntity::UpdateGSMLightSourceWideDepthFrustum(int nFrustumIndex, const SRenderingPassInfo& passInfo)
+{
+	CRY_ASSERT(nFrustumIndex >= 0);
+
+	static ICVar* pWideDepth = GetConsole()->GetCVar("r_ssdoCTWideDepth");
+	static ICVar* pResolution = GetConsole()->GetCVar("r_ssdoCTWideDepthResolution");
+	static ICVar* pNearDistance = GetConsole()->GetCVar("r_ssdoCTWideDepthNearDistance");
+	static ICVar* pFarDistance = GetConsole()->GetCVar("r_ssdoCTWideDepthFarDistance");
+	static ICVar* pSsdo = GetConsole()->GetCVar("r_ssdo");
+	static ICVar* pSsdoMethod = GetConsole()->GetCVar("r_ssdoMethod");
+	static ICVar* pSsdoRadius = GetConsole()->GetCVar("r_ssdoCTRadius");
+
+	int nLayerCount = 0;
+	if (pWideDepth && pResolution && pNearDistance && pFarDistance && pSsdo && pSsdoMethod && pSsdoRadius && passInfo.IsGeneralPass())
+	{
+		const int method = pSsdoMethod->GetIVal();
+		if (pSsdo->GetIVal() != 0 && (method == 1 || method == 2))
+			nLayerCount = clamp_tpl(pWideDepth->GetIVal(), 0, 2);
+	}
+
+	// The camera the renderer draws the frame with. It differs from the one of the pass while e_CameraGoto overrides
+	// the view, and the renderer builds the projection of the layers from its own.
+	const CCamera& camera = Get3DEngine()->GetRenderingCamera();
+	const float tanHalfFovY = tan_tpl(camera.GetFov() * 0.5f);
+	const float tanHalfFovX = tanHalfFovY * camera.GetProjRatio();
+
+	float kScale[2] = { 2.0f, 1.25f };
+
+	// The near layer has to reach as far beyond the screen as the sampling circle of a pixel at its edge. Close to the
+	// camera the radius of the circle is r_ssdoCTMaxScreenRadius of the screen height, which a factor of two covers up
+	// to about 0.4. Beyond that the layer grows with it (same limits as in CScreenSpaceObscuranceStage).
+	static ICVar* pMaxScreenRadius = GetConsole()->GetCVar("r_ssdoCTMaxScreenRadius");
+	if (pMaxScreenRadius && nLayerCount > 0)
+	{
+		// Radius of the circle over the depth of its pixel
+		const float apparentRadius = tanHalfFovY * clamp_tpl(pMaxScreenRadius->GetFVal(), 0.01f, 2.0f) * 2.0f;
+
+		float scale = kScale[0];
+		for (int axis = 0; axis < 2; ++axis)
+		{
+			// The circle faces the viewer: at the edge of the screen (tangent of the view angle t) it tilts towards
+			// the camera, which carries its outer samples further out
+			const float t = axis ? tanHalfFovY : tanHalfFovX;
+			const float c = sqrt_tpl(1.0f + t * t);
+			const float reach = apparentRadius * c / max(1.0f - apparentRadius * t / c, 0.05f);
+			scale = max(scale, 1.0f + reach / t);
+		}
+
+		// A perspective this wide spends its texels on the far corners, stop before it degenerates
+		const float maxScale = min(4.5f, tan_tpl(DEG2RAD(72.0f)) / tanHalfFovY);
+		kScale[0] = clamp_tpl(scale, kScale[0], max(maxScale, kScale[0]));
+	}
+
+	// The far layer on its own covers every sample of a pixel at the edge of the screen from this depth on, in units
+	// of the radius of the occlusion (the sampling circle faces the viewer, so it reaches radius / depth * sqrt(1 + t^2)
+	// further in the tangent of the view angle t, a little more as the circle tilts towards the camera).
+	// The near layer has to draw up to there, plus the radius an occluder can be behind its receiver.
+	float autoNearDistance = 0.0f;
+	if (nLayerCount > 0)
+	{
+		const float margin = kScale[1] - 1.0f;
+		float minRatio = 1.0f;
+		for (int axis = 0; axis < 2; ++axis)
+		{
+			const float t = axis ? tanHalfFovY : tanHalfFovX;
+			minRatio = min(minRatio, margin * t * sqrt_tpl(1.0f + t * t) / (1.0f + kScale[1] * t * t));
+		}
+		autoNearDistance = max(pSsdoRadius->GetFVal(), 0.01f) * (1.0f / max(minRatio, 0.01f) + 1.0f);
+	}
+
+	int nInitialized = 0;
+
+	// Every slot is always visited, so that a layer which got switched off leaves no stale frustum behind
+	for (int nLayer = 0; nLayer < 2; ++nLayer)
+	{
+		const int nSlot = nFrustumIndex + nInitialized;
+		if (nSlot >= MAX_GSM_LODS_NUM)
+			break;
+
+		ShadowMapFrustumPtr& pFr = m_pShadowMapInfo->pGSM[nSlot];
+
+		if (nLayer >= nLayerCount)
+		{
+			if (pFr && pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+			{
+				pFr->ClearUpdates(~0u);
+				pFr->ClearSamples(~0u);
+			}
+			continue;
+		}
+
+		if (!pFr)
+			pFr = new ShadowMapFrustum;
+
+		CRY_ASSERT(!pFr->pOnePassShadowView);
+
+		const float fNearDist = max(camera.GetNearPlane(), 0.05f);
+		const float fConfiguredFar = (nLayer == 0) ? pNearDistance->GetFVal() : pFarDistance->GetFVal();
+		const float fAutoFar = (nLayer == 0) ? autoNearDistance : autoNearDistance * 4.0f;
+		const float fFarDist = clamp_tpl(fConfiguredFar > 0.0f ? fConfiguredFar : fAutoFar, fNearDist + 0.5f, camera.GetFarPlane());
+		const float fWideFov = 2.0f * atan_tpl(kScale[nLayer] * tanHalfFovY);
+
+		pFr->m_eFrustumType = ShadowMapFrustum::e_WideDepth;
+		pFr->pShadowCacheData.reset();
+		pFr->RequestUpdates(1);
+		pFr->RequestSamples(1);
+		pFr->bIncrementalUpdate = false;
+		pFr->bIsMGPUCopy = false;
+		pFr->bUseShadowsPool = false;
+		pFr->bOmniDirectionalShadow = false;
+		pFr->bBlendFrustum = false;
+		pFr->fBlendVal = 1.0f;
+		pFr->fShadowFadingDist = 0.0f;
+		pFr->nShadowPoolUpdateRate = 0;
+
+		pFr->pLightOwner = m_light.m_pOwner;
+		pFr->m_Flags = m_light.m_Flags;
+		pFr->nUpdateFrameId = passInfo.GetFrameID();
+		pFr->nShadowMapLod = nSlot;
+		pFr->nWideDepthLayer = (uint8)nLayer;
+		pFr->fWideDepthScale = kScale[nLayer];
+		pFr->nTexSize = clamp_tpl(pResolution->GetIVal(), 128, 4096);
+		pFr->fRadius = m_light.m_fRadius;
+
+		// The "light" is the camera
+		pFr->vProjTranslation = camera.GetPosition() + camera.GetViewdir() * fFarDist;
+		pFr->vLightSrcRelPos = -camera.GetViewdir() * fFarDist;
+
+		pFr->fFOV = RAD2DEG(fWideFov);
+		pFr->fProjRatio = 1.0f;
+		pFr->fNearDist = fNearDist;
+		pFr->fFarDist = fFarDist;
+		pFr->fRendNear = fNearDist;
+
+		pFr->fFrustrumSize = 1.0f;
+		pFr->fWidthS = pFr->fWidthT = 1.0f;
+		pFr->fBlurS = pFr->fBlurT = 0.0f;
+
+		// The depth is turned back into positions, a bias would displace them
+		pFr->fDepthConstBias = 0.0f;
+		pFr->fDepthSlopeBias = 0.0f;
+		pFr->fDepthTestBias = 0.0f;
+		pFr->fDepthBiasClamp = 0.0f;
+
+		// Culling: the frustum of the camera with the wider field of view and the clip planes of the layer
+		CCamera& frustumCam = pFr->FrustumPlanes[0] = camera;
+		frustumCam.SetFrustum(camera.GetViewSurfaceX(), camera.GetViewSurfaceZ(), fWideFov, fNearDist, fFarDist, camera.GetPixelAspectRatio());
+		pFr->FrustumPlanes[1] = frustumCam;
+
+		Vec3 vertices[8];
+		frustumCam.GetFrustumVertices(vertices);
+		pFr->aabbCasters.Reset();
+		for (int i = 0; i < 8; ++i)
+			pFr->aabbCasters.Add(vertices[i]);
+		pFr->aabbCasters.Add(camera.GetPosition());
+
+		CollectShadowCascadeForOnePassTraversal(pFr);
+		++nInitialized;
+	}
+
+	return nInitialized;
+}
+
 int CLightEntity::UpdateGSMLightSourceNearestShadowFrustum(int nFrustumIndex, const SRenderingPassInfo& passInfo)
 {
 	CRY_ASSERT(nFrustumIndex >= 0 && nFrustumIndex < MAX_GSM_LODS_NUM);
@@ -558,6 +734,7 @@ bool CLightEntity::IsOnePassTraversalFrustum(const ShadowMapFrustum* pFr)
 	  pFr->m_eFrustumType == ShadowMapFrustum::e_GsmCached ||
 	  pFr->m_eFrustumType == ShadowMapFrustum::e_HeightMapAO ||
 	  pFr->m_eFrustumType == ShadowMapFrustum::e_LPVRsm ||
+	  pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth ||
 	  pFr->m_eFrustumType == ShadowMapFrustum::e_GsmDynamic ||
 	  pFr->m_eFrustumType == ShadowMapFrustum::e_GsmDynamicDistance);
 }

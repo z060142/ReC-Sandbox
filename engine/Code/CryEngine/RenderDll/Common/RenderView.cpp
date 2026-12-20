@@ -2742,6 +2742,9 @@ void CRenderView::SShadows::CreateFrustumGroups()
 		case ShadowMapFrustum::e_LPVRsm:
 			m_frustumsByType[eShadowFrustumRenderType_LPVRsm].push_back(&fr);
 			break;
+		case ShadowMapFrustum::e_WideDepth:
+			m_frustumsByType[eShadowFrustumRenderType_WideDepth].push_back(&fr);
+			break;
 		case ShadowMapFrustum::e_Nearest:
 		case ShadowMapFrustum::e_PerObject:
 			if (fr.pFrustum->ShouldSample())

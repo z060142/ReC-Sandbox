@@ -17,6 +17,7 @@
 	#include "Common/RenderView.h"
 	#include "GraphicsPipeline/TiledLightVolumes.h"
 	#include "GraphicsPipeline/ShadowMap.h"
+	#include "GraphicsPipeline/ScreenSpaceObscurance.h"
 
 _smart_ptr<CTexture> CSvoRenderer::s_pRsmColorMap;
 _smart_ptr<CTexture> CSvoRenderer::s_pRsmNormlMap;
@@ -591,6 +592,29 @@ void CSvoRenderer::ConeTracePass(SSvoTargetsSet* pTS)
 
 	rp.SetTexture(8, GetUtils().GetVelocityObjectRT(RenderView()));
 
+	// r_ssdoCTVoxelHandoff: the diffuse rays take their first meters from the ray masks of CORTDO
+	CScreenSpaceObscuranceStage::SRayMasks rayMasks;
+	bool bHandoff = false;
+	if (pTS == &m_pPasses->m_tsDiff && CRendererCVars::CV_r_ssdoCTVoxelHandoff != 0)
+	{
+		if (auto* pObscuranceStage = RenderView()->GetGraphicsPipeline()->GetStage<CScreenSpaceObscuranceStage>())
+			bHandoff = pObscuranceStage->GetRayMasks(rayMasks);
+	}
+	rp.SetTexture(21, bHandoff ? rayMasks.pTexture : CRendererResources::s_ptexBlack);
+
+	// Blocked rays take the light of their occluder from the last frame. Not without light bounces: there the output
+	// is the visibility of the sky.
+	bool bHandoffBounce = false;
+	if (bHandoff && GetIntegratioMode() && CRendererCVars::CV_r_ssdoCTVoxelHandoffBounce)
+	{
+		auto pTexHDRTargetPrev = pipelineResources.m_pTexHDRTargetPrev[RenderView()->GetCurrentEye()];
+		if (pTexHDRTargetPrev->GetUpdateFrameID() > 1)
+		{
+			rp.SetTexture(12, pTexHDRTargetPrev);
+			bHandoffBounce = true;
+		}
+	}
+
 	SetupCommonSamplers(rp);
 
 	rp.BeginConstantUpdate();
@@ -600,6 +624,27 @@ void CSvoRenderer::ConeTracePass(SSvoTargetsSet* pTS)
 	if (bBindDynamicLights)
 	{
 		SetupLightSources(m_arrLightsDynamic, rp);
+	}
+
+	{
+		static CCryNameR paramsName("SVO_HandoffParams");
+		static CCryNameR patternName("SVO_HandoffPattern");
+		static CCryNameR sizeName("SVO_HandoffSize");
+
+		Vec4 params(0, 0, 0, 0), pattern(0, 0, 0, 0), size(1, 1, 0, 0);
+
+		// Needs nothing of the masks, only the depth buffer
+		const float carve = (pTS == &m_pPasses->m_tsDiff) ? (CRendererCVars::CV_r_ssdoCTVoxelHandoffCarve ? 1.0f : 0.0f) : 0.0f;
+		size.z = carve;
+		if (bHandoff)
+		{
+			params = Vec4(float(clamp_tpl(CRendererCVars::CV_r_ssdoCTVoxelHandoff, 0, 2)), rayMasks.radiusParams.x, rayMasks.radiusParams.y, bHandoffBounce ? 1.0f : 0.0f);
+			pattern = rayMasks.patternParams;
+			size = Vec4(float(rayMasks.pTexture->GetWidth()), float(rayMasks.pTexture->GetHeight()), carve, 0);
+		}
+		rp.SetConstantArray(paramsName, &params, 1);
+		rp.SetConstantArray(patternName, &pattern, 1);
+		rp.SetConstantArray(sizeName, &size, 1);
 	}
 
 	rp.Execute();

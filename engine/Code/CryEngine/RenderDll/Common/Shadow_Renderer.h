@@ -40,6 +40,7 @@ struct ShadowMapFrustum : public CMultiThreadRefCount
 		e_Nearest            = 4,
 		e_PerObject          = 5,
 		e_LPVRsm             = 6, // reflective shadow map fitted to the light propagation volume, see CLPVStage
+		e_WideDepth          = 7, // depth around the view frustum for the occluders of r_ssdoMethod 1 to 3 (r_ssdoCTWideDepth), not a shadow map
 
 		e_NumTypes
 	};
@@ -154,6 +155,8 @@ public:
 	int                             nShadowMapLod;                // currently use as GSMLod, can be used as cubemap side, -1 means this variable is not used
 	int                             nShadowCacheLod;
 	uint8                           nLpvCascadeIndex = 0;         // e_LPVRsm only: which LPV cascade this RSM view feeds
+	uint8                           nWideDepthLayer = 0;          // e_WideDepth only: 0 is the near layer, 1 the far one
+	float                           fWideDepthScale = 1.0f;       // e_WideDepth only: extent of the layer relative to the view frustum of the camera
 	uint32                          m_Flags;
 
 	// Render view that is used to accumulate items for this frustum.

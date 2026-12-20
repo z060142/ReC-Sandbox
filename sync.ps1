@@ -1,12 +1,12 @@
 # ReC-Sandbox sync
 # Regenerates this repository's engine/, patches/ and docs/ trees from the local development
-# engine (E:\coding3\ReC_sandbox\CRYENGINE_Source, branch dev) against its pristine baseline
+# engine (E:\ReC-DEV\CRYENGINE_Source, branch dev) against its pristine baseline
 # (branch main). Run after every reviewed development stage, then commit here.
 #
 #   powershell -ExecutionPolicy Bypass -File sync.ps1 [-DevRepo <path>] [-BaseRef main] [-DevRef dev]
 
 param(
-    [string]$DevRepo = "E:\coding3\ReC_sandbox\CRYENGINE_Source",
+    [string]$DevRepo = "E:\ReC-DEV\CRYENGINE_Source",
     [string]$BaseRef = "main",
     [string]$DevRef  = "dev"
 )

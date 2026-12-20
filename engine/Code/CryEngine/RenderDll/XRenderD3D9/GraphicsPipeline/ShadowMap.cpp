@@ -258,7 +258,8 @@ void CShadowMapStage::ReAllocateResources(const SShadowConfig shadowConfig)
 			if (cachedPass.m_eFrustumType == EFrustumType::e_GsmDynamic ||
 				cachedPass.m_eFrustumType == EFrustumType::e_GsmDynamicDistance ||
 				cachedPass.m_eFrustumType == EFrustumType::e_PerObject ||
-				cachedPass.m_eFrustumType == EFrustumType::e_Nearest)
+				cachedPass.m_eFrustumType == EFrustumType::e_Nearest ||
+				cachedPass.m_eFrustumType == EFrustumType::e_WideDepth)
 			{
 				ETEX_Format texFormat = GetShadowTexFormat(shadowConfig, EPass(lightType));
 
@@ -301,7 +302,8 @@ void CShadowMapStage::OnEntityDeleted(IRenderNode* pRenderNode)
 				if (cachedPass.m_eFrustumType == EFrustumType::e_GsmDynamic ||
 					cachedPass.m_eFrustumType == EFrustumType::e_GsmDynamicDistance ||
 					cachedPass.m_eFrustumType == EFrustumType::e_PerObject ||
-					cachedPass.m_eFrustumType == EFrustumType::e_Nearest)
+					cachedPass.m_eFrustumType == EFrustumType::e_Nearest ||
+					cachedPass.m_eFrustumType == EFrustumType::e_WideDepth)
 				{
 					cachedPass.m_pDepthTarget->ReleaseDeviceTexture(false);
 				}
@@ -736,6 +738,13 @@ void CShadowMapStage::PreparePassIDForFrustum(const SShadowFrustumToRender& frus
 				cry_sprintf(profileLabel, "SUN FRUSTUM (LPV RSM UNCLAIMED)");
 			}
 			break;
+		case CRenderView::eShadowFrustumRenderType_WideDepth:
+			{
+				// Drawn like a cascade of the sun: depth only, linear between the near and the far plane
+				passID = ePass_DirectionalLight;
+				cry_sprintf(profileLabel, "WIDE DEPTH %i", (int)frustum.nWideDepthLayer);
+			}
+			break;
 		case CRenderView::eShadowFrustumRenderType_Custom:
 			{
 				passID = ePass_DirectionalLight;
@@ -786,10 +795,15 @@ bool CShadowMapStage::PrepareOutputsForPass(const SShadowFrustumToRender& frustu
 
 		if (frustum.m_eFrustumType == ShadowMapFrustum::e_GsmDynamic ||
 		    frustum.m_eFrustumType == ShadowMapFrustum::e_PerObject ||
-		    frustum.m_eFrustumType == ShadowMapFrustum::e_Nearest)
+		    frustum.m_eFrustumType == ShadowMapFrustum::e_Nearest ||
+		    frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth)
 		{
 			// Only look for a (possibly) existing CTexture object (without re-creating the device-resource)
 			pDepthTarget = CTexture::GetOrCreateTextureObjectPtr(pName, frustum.nTextureWidth, frustum.nTextureHeight, 1, frustum.m_eReqTT, FT_USAGE_TEMPORARY | FT_NOMIPS | FT_STATE_CLAMP, frustum.m_eReqTF);
+
+			// The resolution of the wide depth follows a cvar, the object found by its name may still have the old one
+			if (frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+				pDepthTarget->Invalidate(frustum.nTextureWidth, frustum.nTextureHeight, frustum.m_eReqTF);
 
 			// Check if the embedded device-resource exist, and only create a new one when this is the first request
 			if (!CTexture::IsTextureExist(pDepthTarget))
@@ -954,6 +968,19 @@ _smart_ptr<CTexture> CShadowMapStage::PrepareOutputsForFrustumWithCaching(const 
 	return pDepthTarget;
 }
 
+Matrix44A CShadowMapStage::GetWideDepthProjection(const SRenderViewInfo& viewInfo, const ShadowMapFrustum& frustum)
+{
+	// Symmetric, without the jitter of the temporal anti aliasing: users go through view space directions
+	const Matrix44A& cameraProj = viewInfo.unjitteredProjMatrix;
+	const float scale = max(frustum.fWideDepthScale, 1.0f);
+	const float fovY = 2.0f * atan_tpl(scale / cameraProj.m11);
+	const float aspect = cameraProj.m11 / cameraProj.m00;
+
+	Matrix44A proj;
+	mathMatrixPerspectiveFov(&proj, fovY, aspect, frustum.fNearDist, frustum.fFarDist);
+	return proj;
+}
+
 void CShadowMapStage::PrepareShadowPassForFrustum(const SShadowFrustumToRender& frustumToRender, int nSide, CShadowMapPass& targetPass) const
 {
 	const CRenderView* pMainView = RenderView();
@@ -981,6 +1008,13 @@ void CShadowMapStage::PrepareShadowPassForFrustum(const SShadowFrustumToRender& 
 			CShadowUtils::GetShadowMatrixForObject(proj, view, frustumInfo, frustum.vLightSrcRelPos, aabb);
 
 			viewProj = view * proj;
+		}
+		else if (frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+		{
+			// The view of the camera with a wider field of view. Built here and not by the 3D engine, so that it is
+			// exactly the view the depth buffer of this frame was drawn with.
+			const SRenderViewInfo& viewInfo = pMainView->GetViewInfo(CCamera::eEye_Left);
+			viewProj = viewInfo.viewMatrix * GetWideDepthProjection(viewInfo, frustum);
 		}
 
 		Matrix44A viewProjOrig = viewProj;
@@ -1109,6 +1143,10 @@ bool CShadowMapStage::CShadowMapPass::PrepareResources(const CRenderView* pMainV
 		cb->CP_ShadowGen_LightPos = Vec4(frustum.vLightSrcRelPos + frustum.vProjTranslation, 0);
 		cb->CP_ShadowGen_ViewPos = Vec4(pMainView->GetCamera(CCamera::eEye_Left).GetPosition(), 0);
 		cb->CP_ShadowGen_DepthTestBias = Vec4(ZERO); // TODO
+
+		// w: keep the depth of the projection instead of a linear one, see CommonShadowGenPass.cfi
+		if (frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+			cb->CP_ShadowGen_DepthTestBias.w = 1.0f;
 
 		cb->CP_ShadowGen_FrustrumInfo = m_FrustumInfo;
 

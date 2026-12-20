@@ -2,7 +2,7 @@
 
 A native CRYENGINE 5.7 plugin providing the **Phone Tracker** entity component (Sandbox
 category: **Tracking / Phone Tracker**): it receives packets from the Android ARCore phone
-tracker (`cryengine-57-lts/androidtracker`), drives an entity's position and rotation from the
+tracker ([ReC-PhoneTracker](https://github.com/z060142/ReC-PhoneTracker)), drives an entity's position and rotation from the
 6DoF pose, and forwards the lens faders on the phone (focal length / aperture / focus / ISO /
 EV) to a **Cinematic Camera** component.
 
@@ -224,7 +224,7 @@ lost datagram never leaves the engine stuck on an old value. Flags: `EnableDepth
 | 5 / 6 | Pause / Resume | Pause / resume. |
 | 7 | SetFocus | PC -> phone: autofocus result, param = focus distance in millimetres. |
 
-## Phone app (androidtracker)
+## Phone app (ReC-PhoneTracker)
 
 Main screen: connection status card (host:port, transport, pose, seq, rate cap) + **Settings**
 (PC IP, pose port, send rate cap with 0 = native, UDP/TCP) + a **Lens** panel toggle +

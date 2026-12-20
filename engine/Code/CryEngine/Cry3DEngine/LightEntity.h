@@ -75,6 +75,7 @@ public:
 	int                                  UpdateGSMLightSourceCachedShadowFrustum(int nFirstLod, int nLodCount, bool isHeightMapAOEnabled, float& fDistFromViewDynamicLod, float fRadiusDynamicLod, const SRenderingPassInfo& passInfo);
 	int                                  UpdateGSMLightSourceLPVRsmFrustum(int nFrustumIndex, int nCacheLod, int nCascadeCount, const SRenderingPassInfo& passInfo);
 	static int                           GetLPVRsmCascadeCount();
+	int                                  UpdateGSMLightSourceWideDepthFrustum(int nFrustumIndex, const SRenderingPassInfo& passInfo);
 	int                                  UpdateGSMLightSourceNearestShadowFrustum(int nFrustumIndex, const SRenderingPassInfo& passInfo);
 	static bool                          IsLPVRsmEnabled();
 	bool                                 ProcessFrustum(int nLod, float fCamBoxSize, float fDistanceFromView, PodArray<struct SPlaneObject>& lstCastersHull, const SRenderingPassInfo& passInfo);

@@ -1,11 +1,13 @@
 # Sync manifest
 
 Baseline : main @ a34100a9 (pristine CRYENGINE 5.7.1)
-Dev      : dev @ c9e6c206
-Synced   : 2026-09-20 01:36
+Dev      : dev @ 63eaa52a
+Synced   : 2026-12-20 13:23
 
 ## Commits (newest first)
 
+- 63eaa52a feat: integrate CORTDO (CTDO) svogi-handoff with wide depth
+- 4d79b818 docs: point CryPhoneTracker at the renamed phonetracker repo
 - c9e6c206 !B (Sandbox) Repaint the colour overlay on every settled move.
 - 2b776bc4 !B (Terrain Plate) Never ask the terrain for a height below 0.
 - 60fd7a13 !F (Terrain Plate) Add Mirror Z and Ground Level so the plate can dig.
@@ -326,6 +328,7 @@ Synced   : 2026-09-20 01:36
 - M	Code/CryEngine/Cry3DEngine/LightEntity.cpp
 - M	Code/CryEngine/Cry3DEngine/LightEntity.h
 - M	Code/CryEngine/Cry3DEngine/ObjectsTree.cpp
+- M	Code/CryEngine/Cry3DEngine/ObjectsTree.h
 - M	Code/CryEngine/Cry3DEngine/RoadRenderNode.cpp
 - M	Code/CryEngine/Cry3DEngine/SVO/SceneTree.cpp
 - M	Code/CryEngine/Cry3DEngine/ShadowCache.cpp
@@ -372,6 +375,7 @@ Synced   : 2026-09-20 01:36
 - M	Code/CryEngine/RenderDll/XRenderD3D9/CMakeLists.txt
 - M	Code/CryEngine/RenderDll/XRenderD3D9/D3DHWShader.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/D3DRendPipeline.cpp
+- M	Code/CryEngine/RenderDll/XRenderD3D9/D3DShadows.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/D3DSystem.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/D3D_SVO.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/DeviceManager/DeviceObjectHelpers.cpp
@@ -399,6 +403,8 @@ Synced   : 2026-09-20 01:36
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneForward.cpp
 - A	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.cpp
 - A	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.h
+- M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ScreenSpaceObscurance.cpp
+- M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ScreenSpaceObscurance.h
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ShadowMap.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ShadowMap.h
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/Sky.cpp
@@ -549,6 +555,8 @@ Synced   : 2026-09-20 01:36
 - M	Engine/Shaders/CMakeLists.txt
 - M	Engine/Shaders/HWScripts/CryFX/Clouds.cfx
 - M	Engine/Shaders/HWScripts/CryFX/CommonMath.cfi
+- M	Engine/Shaders/HWScripts/CryFX/CommonSVO.cfi
+- M	Engine/Shaders/HWScripts/CryFX/CommonShadowGenPass.cfi
 - M	Engine/Shaders/HWScripts/CryFX/DeferredShading.cfx
 - M	Engine/Shaders/HWScripts/CryFX/DepthOfField.cfx
 - M	Engine/Shaders/HWScripts/CryFX/Eye.cfx
@@ -571,6 +579,7 @@ Synced   : 2026-09-20 01:36
 - M	Engine/Shaders/HWScripts/CryFX/Stars.cfx
 - M	Engine/Shaders/HWScripts/CryFX/Sunshafts.cfx
 - M	Engine/Shaders/HWScripts/CryFX/TiledShading.cfi
+- M	Engine/Shaders/HWScripts/CryFX/Total_Illumination.cfx
 - M	Engine/Shaders/HWScripts/CryFX/VolumetricFog.cfi
 - M	Engine/Shaders/HWScripts/CryFX/Water.cfx
 - M	Engine/Shaders/HWScripts/CryFX/WaterReflectionsPass.cfi
@@ -581,3 +590,9 @@ Synced   : 2026-09-20 01:36
 - M	Tools/CMake/BuildEngine.cmake
 - M	Tools/CMake/BuildSandbox.cmake
 - M	Tools/CMake/CRYENGINE-MSVC.cmake
+- A	Tools/SSDOEval/.gitignore
+- A	Tools/SSDOEval/check_shader.py
+- A	Tools/SSDOEval/cornell_box.py
+- A	Tools/SSDOEval/defaults_measured.cfg
+- A	Tools/SSDOEval/ssdo_eval.py
+- A	Tools/SSDOEval/svogi_eval.py

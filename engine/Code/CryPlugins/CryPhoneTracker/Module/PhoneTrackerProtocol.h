@@ -1,6 +1,6 @@
 // CryPhoneTracker - wire format shared with the Android "phonetracker" app.
-// Keep in sync with androidtracker/app/src/main/java/tw/bigspring/phonetracker/net/PacketCodec.kt
-// and androidtracker/tools/pose_monitor.py.
+// Keep in sync with phonetracker/app/src/main/java/tw/bigspring/phonetracker/net/PacketCodec.kt
+// and phonetracker/tools/pose_monitor.py.
 #pragma once
 
 namespace Cry

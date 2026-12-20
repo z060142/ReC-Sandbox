@@ -94,6 +94,15 @@ part. Temporal filtering keeps the volume stable while the camera moves; the his
 any `r_LPV*` change. Debug views under `r_LPVDebug`. Shader: `engine/Engine/Shaders/HWScripts/CryFX/LPV.cfi`,
 renderer stage `GraphicsPipeline/LPV.{h,cpp}`. The related loose `RunTime.ext` rule above applies.
 
+### CORTAO / CORTDO
+
+The ray-traced screen-space occlusion of [CTDO](https://github.com/z060142/CTDO) (branch
+`svogi-handoff`), integrated next to the stock SSDO: `r_ssdoMethod 1` is CORTAO, `r_ssdoMethod 2`
+is CORTDO, with the SVOGI hand-over (screen-space voxel carving) and the wide depth layers. Stock
+behaviour is unchanged at `r_ssdoMethod 0`. The wide depth frustums sit next to the LPV reflective
+shadow maps (`e_LPVRsm` 6, `e_WideDepth` 7). The measurement tools of that repository are under
+`engine/Tools/SSDOEval`.
+
 ### Terrain Plate
 
 An entity component (**Geometry → Terrain Plate**) that turns a heightmap (`.r16`, `.raw`, `.pgm`,

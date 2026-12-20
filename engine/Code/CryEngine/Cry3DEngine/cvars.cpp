@@ -1191,7 +1191,7 @@ void CVars::Init()
 	                                         "Show only items containing specified text");
 
 	e_CameraGoto = REGISTER_STRING("e_CameraGoto", "0", VF_CHEAT,
-	                               "Move cameras to a certain pos/angle");
+	                               "Move cameras to a certain pos/angle: x y z pitch roll yaw [vertical field of view in degrees]");
 	e_DebugDrawFilter = REGISTER_STRING("e_DebugDrawFilter", "", VF_NULL,
 	                                    "Show a specified text on DebugDraw");
 

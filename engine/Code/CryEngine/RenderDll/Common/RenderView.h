@@ -101,6 +101,7 @@ public:
 		eShadowFrustumRenderType_LocalLight  = 3,
 		eShadowFrustumRenderType_Custom      = 4,
 		eShadowFrustumRenderType_LPVRsm      = 5,
+		eShadowFrustumRenderType_WideDepth   = 6,
 
 		eShadowFrustumRenderType_Count,
 		eShadowFrustumRenderType_First = eShadowFrustumRenderType_SunCached

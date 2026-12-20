@@ -661,13 +661,14 @@ FrustumMaskType COctreeNode::UpdateCullMask(uint32 onePassTraversalFrameId, uint
 			for (uint32 n = 0, passId = n + 1, l = (uint32)shadowPasses->size(); n < l; ++n, ++passId)
 			{
 				const ShadowMapFrustum* pFr = shadowPasses->at(n).GetIRenderView()->GetShadowFrustumOwner();
-				if (pFr && pFr->m_eFrustumType == ShadowMapFrustum::e_LPVRsm)
+				// The wide depth views look from the camera, the hull swept towards the sun says nothing about them either
+				if (pFr && (pFr->m_eFrustumType == ShadowMapFrustum::e_LPVRsm || pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth))
 				{
 					keepMask |= FMBIT(passId);
 				}
 			}
 
-			passCullMask &= keepMask;   // cull all except main view (and the LPV RSM)
+			passCullMask &= keepMask;   // cull all except main view, the LPV RSM and the wide depth views
 		}
 
 		if ((passCullMask & ~kPassCullMainMask) != 0)
@@ -2758,7 +2759,12 @@ void COctreeNode::RenderObjectIntoShadowViews(const SRenderingPassInfo& passInfo
 {
 	CRY_ASSERT(!passInfoGeneral.IsShadowPass(), "RenderObjectIntoShadowViews expects to get a general pass as input.");
 
-	if (IsShadowCaster(pObj) &&
+	// The wide depth views (r_ssdoCTWideDepth) stand in for the depth buffer around the screen. They take what the camera
+	// would see there, which doesn't depend on whether an object casts a shadow.
+	const bool bShadowCaster = IsShadowCaster(pObj);
+	const bool bWideDepthCaster = IsWideDepthCaster(pObj, bShadowCaster);
+
+	if ((bShadowCaster || bWideDepthCaster) &&
 	    (passCullMask & ~kPassCullMainMask) != 0 &&
 	    pObj->m_fWSMaxViewDist > fMinShadowCasterViewDist &&
 	    fEntDistance < pObj->m_fWSMaxViewDist * GetCVars()->e_ShadowsCastViewDistRatio)
@@ -2775,6 +2781,20 @@ void COctreeNode::RenderObjectIntoShadowViews(const SRenderingPassInfo& passInfo
 
 			const ShadowMapFrustum* pFr = passInfoShadow.GetIRenderView()->GetShadowFrustumOwner();
 			bool bMarkedForTraversal = (pObj->m_onePassTraversalFrameId == passInfoGeneral.GetMainFrameID());
+
+			if (pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+			{
+				if (bWideDepthCaster)
+				{
+					passInfoShadow.GetRendItemSorter().IncreaseObjectCounter();
+					Get3DEngine()->RenderRenderNode_ShadowPass(pObj, passInfoShadow);
+				}
+
+				continue;
+			}
+
+			if (!bShadowCaster)
+				continue;
 
 			if (bMarkedForTraversal)
 			{
@@ -2835,6 +2855,31 @@ bool COctreeNode::IsShadowCaster(IRenderNode* pObj)
 	auto renderFlags = pObj->GetRndFlags();
 
 	return (renderFlags & ERF_CASTSHADOWMAPS) && (pObj->GetRenderNodeType() != eERType_Light) && !(renderFlags & skipShadowCastersRndFlags);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+bool COctreeNode::IsWideDepthCaster(IRenderNode* pObj, bool bShadowCaster)
+{
+	// Not what the camera doesn't get to see either
+	const auto skipRndFlags = ERF_HIDDEN | ERF_HIDDEN_FROM_CAMERA | ERF_COLLISION_PROXY | ERF_RAYCAST_PROXY | ERF_STATIC_INSTANCING;
+	if (pObj->GetRndFlags() & skipRndFlags)
+		return false;
+
+	if (bShadowCaster)
+		return true;
+
+	// Without a shadow only the kinds of nodes that are solid geometry
+	switch (pObj->GetRenderNodeType())
+	{
+	case eERType_Brush:
+	case eERType_MovableBrush:
+	case eERType_Vegetation:
+	case eERType_Character:
+		return true;
+
+	default:
+		return false;
+	}
 }
 
 ///////////////////////////////////////////////////////////////////////////////

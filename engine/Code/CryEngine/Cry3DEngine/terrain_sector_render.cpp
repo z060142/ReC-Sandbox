@@ -413,7 +413,15 @@ void CTerrainNode::DrawArray(const SRenderingPassInfo& passInfo)
 		vScale.z = 1.f;
 		const auto objMat = Matrix34::CreateScale(vScale, Vec3{ static_cast<float>(m_nOriginX), static_cast<float>(m_nOriginY), 0.0f });
 
-		CLodValue lodValue(3, 0, 3);
+		// The shadow maps get the terrain lowered against shadow acne (e_TerrainMeshInstancingShadowBias). The wide depth
+		// views (r_ssdoCTWideDepth) stand in for the depth buffer and need it where it is. The offset is part of the
+		// render object, so they use one of their own. It has to stay negative: that is what makes the shader read
+		// the height from the elevation texture.
+		const ShadowMapFrustum* pShadowFrustum = passInfo.IsShadowPass() ? passInfo.GetIRenderView()->GetShadowFrustumOwner() : nullptr;
+		const bool bWideDepth = pShadowFrustum && pShadowFrustum->m_eFrustumType == ShadowMapFrustum::e_WideDepth;
+		const int nRenderObjectSlot = bWideDepth ? 4 : 3;
+
+		CLodValue lodValue(nRenderObjectSlot, 0, nRenderObjectSlot);
 		if (!GetObjManager()->AddOrCreatePersistentRenderObject(pTempData, pTerrainRenderObject, &lodValue, objMat, passInfo))
 		{
 			pTerrainRenderObject->m_pRenderNode = this;
@@ -424,7 +432,7 @@ void CTerrainNode::DrawArray(const SRenderingPassInfo& passInfo)
 
 			pTerrainRenderObject->m_nTextureID = -(int)m_nTexSet.nSlot0 - 1;
 			pTerrainRenderObject->m_data.m_pTerrainSectorTextureInfo = &m_nTexSet;
-			pTerrainRenderObject->m_data.m_fMaxViewDistance = min(-0.01f, -GetCVars()->e_TerrainMeshInstancingShadowBias * powf(2.f, (float)m_nTreeLevel));
+			pTerrainRenderObject->m_data.m_fMaxViewDistance = bWideDepth ? -0.001f : min(-0.01f, -GetCVars()->e_TerrainMeshInstancingShadowBias * powf(2.f, (float)m_nTreeLevel));
 
 			pRenderMesh->SetCustomTexID(m_nTexSet.nTex0);
 

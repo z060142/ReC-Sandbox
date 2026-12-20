@@ -1154,7 +1154,8 @@ void C3DEngine::UpdateRenderingCamera(const char* szCallerName, const SRendering
 		{
 			Ang3 aAngDeg;
 			Vec3 vPos;
-			int args = sscanf(pCamGoto, "%f %f %f %f %f %f", &vPos.x, &vPos.y, &vPos.z, &aAngDeg.x, &aAngDeg.y, &aAngDeg.z);
+			float fovDeg = 0.0f;
+			int args = sscanf(pCamGoto, "%f %f %f %f %f %f %f", &vPos.x, &vPos.y, &vPos.z, &aAngDeg.x, &aAngDeg.y, &aAngDeg.z, &fovDeg);
 			if (args >= 3)
 			{
 				Vec3 curPos = newCam.GetPosition();
@@ -1170,6 +1171,11 @@ void C3DEngine::UpdateRenderingCamera(const char* szCallerName, const SRendering
 					mat.SetTranslation(vPos);
 					mat.SetRotation33(Matrix33::CreateRotationXYZ(DEG2RAD(aAngDeg)));
 					newCam.SetMatrix(mat);
+				}
+				// Optional field of view, for measurements that compare views of a different extent
+				if (args >= 7 && fovDeg > 1.0f && fovDeg < 179.0f)
+				{
+					newCam.SetFrustum(newCam.GetViewSurfaceX(), newCam.GetViewSurfaceZ(), DEG2RAD(fovDeg), newCam.GetNearPlane(), newCam.GetFarPlane(), newCam.GetPixelAspectRatio());
 				}
 			}
 		}

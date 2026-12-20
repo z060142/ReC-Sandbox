@@ -764,6 +764,1382 @@ technique SSDO_Filter
   }
 }
 
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Occluder based directional occlusion: CORTAO, CORTDO and a ray marched reference (r_ssdoMethod 1-3)
+//
+// All of them turn depth samples into circular occluders around the receiver:
+//  - CORTAO counts the rays of a fixed set that are blocked by any occluder. It is based on the CORTAO
+//    reference implementation v1.0.2 by Daniel Isheden (MIT License, Copyright (c) 2026 Daniel Isheden,
+//    https://github.com/theagentd/CORTAO), rewritten for the CRYENGINE deferred pipeline.
+//  - CORTDO keeps the analytic "form factor of disks" of SSDO_Sampling for the amount of occlusion of
+//    every occluder, and uses the ray mask only to find out how much of it is already covered by others.
+//  - The reference marches rays through the depth buffer and is accumulated over many frames.
+//
+// They run as fullscreen pixel passes on SM5 (packed data lives in a R32F target), consume the linear
+// depth target and the world space GBuffer normals and output the encoding of SSDO_Sampling.
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Note: no trailing comments on #define lines, the CryFX parser cannot handle them
+#define CORTAO_NORMAL_BITS       10
+#define CORTAO_RAY_COUNT         16
+#define CORTAO_GOLDEN_ANGLE      2.39996322972865332
+#define CORTAO_TWO_PI            6.28318530717958648
+
+#define SSDOREF_RAY_COUNT      16
+#define SSDOREF_STEP_COUNT     32
+
+float4 CORTAO_ScreenSize;       // xy: resolution, zw: 1 / resolution
+float4 CORTAO_PrepassParams;    // x: far clip distance, y: random seed (low 16 bits), z: random seed (high 16 bits)
+float4 CORTAO_MipParams;        // xy: resolution of source mip - 1, z: mip index
+float4 CORTAO_UnprojectParams;  // viewDir.xy = tc * xy + zw (view space: x right, y up, -z forward)
+float4 CORTAO_ProjectParams;    // tc = (pos.xy * xy + pos.z * zw) / -pos.z
+float4 CORTAO_RadiusParams;     // x: world radius, y: max apparent radius coefficient, z: normal bias, w: base mip bias
+float4 CORTAO_OccluderParams;   // x: 1 / max slope compensation, y: backface threshold, z: backface boost, w: last valid mip
+float4 CORTAO_PatternParams;    // x: 1 for the 16x16 interleaved pattern, 0 for 4x4, y: second level stratum of the 4x4 pattern
+float4 CORTAO_TemporalParams;   // x: weight of the current frame, y: size of the clip box in deviations, z: 1 if there is a history
+float4 CORTAO_HMAOParams;
+float4 CORTDO_Params;         // x: overlap mode (0: none, 1: per occluder, 2: global), y: 1 to write the ray masks for the voxel GI
+float4 SSDORef_Params;        // x: surface thickness, y: weight of this frame in the running average
+
+// r_ssdoCTWideDepth: layers of depth around the screen, drawn from the camera with a wider field of view and only up to a distance
+float4 CORTAO_WideParams;       // Sampling: x: number of layers. Prepass of a layer: view depth = x / (y - depth * z)
+float4 CORTAO_WideLayer0;       // Near layer. tc = viewDir.xy * xy + 0.5, z: distance it is drawn up to, w: resolution
+float4 CORTAO_WideLayer1;       // Far layer: less of the surroundings, but denser and drawn further
+
+Texture2D<float4>  CORTAOSamp_Norms    : register(t0);
+Texture2D<float4>  CORTAOSamp_LinZ     : register(t1);
+Texture2D<float4>  CORTAOSamp_Packed   : register(t2);
+Texture3D<float4>  CORTAOSamp_Occluder : register(t3);
+Texture2D<float4>  SSDORef_Accum     : register(t4);
+Texture2D<float4>  CORTAOSamp_Wide0    : register(t5);
+Texture2D<float4>  CORTAOSamp_Wide1    : register(t6);
+Texture2D<float4>  CORTAOSamp_HMAODepth: register(t11);
+Texture2D<float4>  CORTAOSamp_HMAO     : register(t12);
+SamplerState       CORTAOSamp_PointClampSS  : register(s0);  //PointClamp
+SamplerState       CORTAOSamp_PointBorderSS : register(s1);  //PointBorder_Black
+
+// Samples per pixel. Runtime flags are only evaluated inside of functions, a #define selected by them at file scope
+// silently keeps a single value for all permutations.
+uint CORTAO_GetSampleCount()
+{
+#if %_RT_SAMPLE3
+	return 32u;
+#else
+	#if %_RT_SAMPLE1
+		#if %_RT_SAMPLE0
+			return 24u;
+		#else
+			return 16u;
+		#endif
+	#else
+		#if %_RT_SAMPLE0
+			return 12u;
+		#else
+			return 8u;
+		#endif
+	#endif
+#endif
+}
+
+uint CORTAO_Seed(uint2 coords)
+{
+	const uint2 q = coords * uint2(1597334677u, 3812015801u);
+	return q.x ^ q.y;
+}
+
+uint CORTAO_Hash(uint n)
+{
+	return n * (n ^ (n >> 15u));
+}
+
+// PCG hash, used where a sequence of well distributed values is needed
+uint CORTAO_NextRandom(uint value)
+{
+	const uint state = value * 747796405u + 2891336453u;
+	const uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+// Sphere map encoded normal with half of CORTAO_NORMAL_BITS per component
+uint CORTAO_EncodeNormal(float3 normal, float2 dither)
+{
+	const uint componentBits = CORTAO_NORMAL_BITS / 2;
+	const uint componentMask = (1u << componentBits) - 1u;
+	const float componentMax = float(componentMask >> 1u);
+
+	const float2 encoded = normal.xy * rsqrt(max(normal.z * 2.0 + 2.0, 1e-6));
+	const int2 values = int2(floor(encoded * componentMax + dither));
+
+	return (uint(values.x) & componentMask) | ((uint(values.y) & componentMask) << componentBits);
+}
+
+// Sign extended components of the packed normal
+int2 CORTAO_UnpackNormalBits(uint packedData)
+{
+	const int componentBits = CORTAO_NORMAL_BITS / 2;
+	return int2(int(packedData << (32 - componentBits)), int(packedData << (32 - componentBits * 2))) >> (32 - componentBits);
+}
+
+float3 CORTAO_DecodeNormal(uint packedData)
+{
+	const int componentBits = CORTAO_NORMAL_BITS / 2;
+	const float componentMax = float(((1u << componentBits) - 1u) >> 1u);
+
+	const float2 e = float2(CORTAO_UnpackNormalBits(packedData)) / componentMax;
+
+	const float z = max(1.0 - dot(e, e), 0.0);
+	return float3(e * (2.0 * sqrt(z)), z * 2.0 - 1.0);
+}
+
+// Frisvad's orthonormal basis
+void CORTAO_ConstructBasis(float3 normal, out float3 tangent, out float3 bitangent)
+{
+	const float a = 1.0 / (1.0 + max(normal.z, -0.9999));
+	const float b = normal.x * normal.y * a;
+	tangent   = float3(normal.x * normal.x * a - 1.0, b, normal.x);
+	bitangent = float3(b, normal.y * normal.y * a - 1.0, normal.y);
+}
+
+float3 CORTAO_RayDirection(uint rayIndex)
+{
+	const float angle = float(rayIndex) * CORTAO_GOLDEN_ANGLE;
+	const float radius = sqrt((float(rayIndex) + 0.5) / float(CORTAO_RAY_COUNT));
+	return float3(cos(angle) * radius, sin(angle) * radius, sqrt(1.0 - radius * radius));
+}
+
+float3 CORTAO_ViewPosition(float2 tc, float linearDepth)
+{
+	return float3(tc * CORTAO_UnprojectParams.xy + CORTAO_UnprojectParams.zw, -1.0) * linearDepth;
+}
+
+// Homogeneous texture coordinates, divide xy by z
+float3 CORTAO_Project(float3 pos)
+{
+	return float3(pos.xy * CORTAO_ProjectParams.xy + pos.z * CORTAO_ProjectParams.zw, -pos.z);
+}
+
+float3 CORTAO_ViewSpaceNormal(int2 pixelCoords)
+{
+	const half3 normalWS = DecodeGBufferNormal(CORTAOSamp_Norms.Load(int3(pixelCoords, 0)));
+	return normalize(mul(CV_ViewMatr, float4(normalWS, 0)).xyz);
+}
+
+// Same encoding as SSDO_Sampling: direction towards the occluders and obscurance. Tiled shading applies the ambient term as (1 - a)^2
+// and the term of a light as (1 - dot(L, direction) * amount)^2, so the direction has to be on the scale of 'a' as well:
+// occludedDirWS comes in with a length of up to the occluded fraction (1 - visibility) and leaves with a length of up to 'a'.
+half4 CORTAO_EncodeOutput(float visibility, float3 occludedDirWS)
+{
+	const float occlusion = 1.0 - saturate(visibility);
+	const float obscurance = 1.0 - sqrt(saturate(visibility));
+	const float directionScale = obscurance / max(occlusion, 1e-4);
+
+	return half4(occludedDirWS * directionScale * 0.5 + 0.5, obscurance);
+}
+
+// Merges the height map AO into the obscurance exactly like SSDO_Sampling does
+float CORTAO_ApplyHeightMapAO(float obscurance, float2 WPos)
+{
+#if %_RT_SAMPLE2
+	// The depth of the packed data lost its low bits to the normal, which is too coarse for the depth weights below
+	const float fCenterDepth = CORTAOSamp_LinZ.Load(int3(WPos, 0)).x;
+	float2 scaledTC = (WPos * CORTAO_HMAOParams.z) * CORTAO_HMAOParams.xy;
+
+	float4 depths0 = CORTAOSamp_HMAODepth.GatherRed(CORTAOSamp_PointClampSS, scaledTC);
+	float4 depths1 = CORTAOSamp_HMAODepth.GatherGreen(CORTAOSamp_PointClampSS, scaledTC);
+
+	float4 occl0 = CORTAOSamp_HMAO.GatherRed(CORTAOSamp_PointClampSS, scaledTC);
+	float4 occl1 = CORTAOSamp_HMAO.GatherGreen(CORTAOSamp_PointClampSS, scaledTC);
+
+	float4 w0 = 1.0 / (abs(depths0 - fCenterDepth) + 1e-5);
+	float4 w1 = 1.0 / (abs(depths1 - fCenterDepth) + 1e-5);
+
+	float hmao = (dot(occl0, w0) + dot(occl1, w1)) / (dot(w0, 1) + dot(w1, 1));
+
+	hmao = 0.7 + 0.3 * hmao * hmao;
+	obscurance = 1 - (saturate(1 - obscurance) * hmao);
+#endif
+	return obscurance;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Prepass: packs linear depth (meters) and a low precision view space normal into 32 bits
+
+pixout CORTAO_Prepass_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const int2 pixelCoords = int2(IN.WPos.xy);
+	const float depth = CORTAOSamp_LinZ.Load(int3(pixelCoords, 0)).x;
+
+	uint packedData = 0u;  // Sky and off-screen samples have a depth of 0
+
+	if (depth < 1.0)
+	{
+		const float linearDepth = depth * CORTAO_PrepassParams.x;
+		const float3 normalVS = CORTAO_ViewSpaceNormal(pixelCoords);
+
+		const uint seed = CORTAO_Hash(CORTAO_Seed(uint2(pixelCoords)) + uint(CORTAO_PrepassParams.y));
+		const float2 dither = float2(seed & 0xFFFFu, seed >> 16u) / 65535.0;
+
+		const uint mask = (1u << CORTAO_NORMAL_BITS) - 1u;
+		packedData = (asuint(linearDepth) & ~mask) | (CORTAO_EncodeNormal(normalVS, dither) & mask);
+	}
+
+	OUT.Color = float4(asfloat(packedData), 0, 0, 0);
+	return OUT;
+}
+
+// Each mip texel picks one texel out of the 2x2 footprint in the previous mip. The choice follows a regular
+// checkerboard like pattern (offset by the seed per mip) instead of noise, which keeps neighboring texels consistent.
+pixout CORTAO_PrepassMip_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const uint2 pixelCoords = uint2(IN.WPos.xy);
+	const uint mip = uint(CORTAO_MipParams.z);
+	const uint2 dither = uint2(CORTAO_PrepassParams.yy) >> uint2(mip * 2u, mip * 2u + 1u);
+	const uint2 srcCoords = min(pixelCoords * 2u + ((pixelCoords.yx ^ dither) & 1u), uint2(CORTAO_MipParams.xy));
+
+	OUT.Color = float4(CORTAOSamp_Packed.Load(int3(srcCoords, 0)).x, 0, 0, 0);
+	return OUT;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Prepass of a wide depth layer (r_ssdoCTWideDepth): the same packing as CORTAO_Prepass_PS. There is no GBuffer
+// outside of the screen, the normal comes from the depth.
+
+// Depth in meters, 0 where the layer shows nothing within its distance
+float CORTAO_WideLinearDepth(int2 pixelCoords)
+{
+	const float depth = CORTAOSamp_LinZ.Load(int3(pixelCoords, 0)).x;
+	return (depth < 1.0) ? CORTAO_WideParams.x / (CORTAO_WideParams.y - depth * CORTAO_WideParams.z) : 0.0;
+}
+
+pixout CORTAO_WidePrepass_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const int2 pixelCoords = int2(IN.WPos.xy);
+	const int2 maxCoords = int2(CORTAO_ScreenSize.xy) - 1;
+	const float depth = CORTAO_WideLinearDepth(pixelCoords);
+
+	uint packedData = 0u;
+
+	if (depth > 0.0)
+	{
+		const float2 tc = (float2(pixelCoords) + 0.5) * CORTAO_ScreenSize.zw;
+		const float3 pos = CORTAO_ViewPosition(tc, depth);
+
+		const float depthL = CORTAO_WideLinearDepth(max(pixelCoords - int2(1, 0), 0));
+		const float depthR = CORTAO_WideLinearDepth(min(pixelCoords + int2(1, 0), maxCoords));
+		const float depthU = CORTAO_WideLinearDepth(max(pixelCoords - int2(0, 1), 0));
+		const float depthD = CORTAO_WideLinearDepth(min(pixelCoords + int2(0, 1), maxCoords));
+
+		// Along each axis the neighbor closer in depth is more likely to lie on the same surface
+		const bool bRight = depthR > 0.0 && (depthL <= 0.0 || abs(depthR - depth) < abs(depth - depthL));
+		const bool bDown  = depthD > 0.0 && (depthU <= 0.0 || abs(depthD - depth) < abs(depth - depthU));
+
+		const float3 alongX = bRight
+			? CORTAO_ViewPosition(tc + float2(CORTAO_ScreenSize.z, 0), depthR) - pos
+			: pos - CORTAO_ViewPosition(tc - float2(CORTAO_ScreenSize.z, 0), depthL);
+		const float3 alongY = bDown
+			? CORTAO_ViewPosition(tc + float2(0, CORTAO_ScreenSize.w), depthD) - pos
+			: pos - CORTAO_ViewPosition(tc - float2(0, CORTAO_ScreenSize.w), depthU);
+
+		// Facing the viewer where there is no neighbor to tell
+		float3 normalVS = -normalize(pos);
+
+		const float3 crossed = cross(alongX, alongY);
+		const float crossedSqr = dot(crossed, crossed);
+		if ((bRight || depthL > 0.0) && (bDown || depthU > 0.0) && crossedSqr > 1e-20)
+		{
+			const float3 geometryNormal = crossed * rsqrt(crossedSqr);
+			normalVS = (dot(geometryNormal, pos) > 0.0) ? -geometryNormal : geometryNormal;
+		}
+
+		const uint seed = CORTAO_Hash(CORTAO_Seed(uint2(pixelCoords)) + uint(CORTAO_PrepassParams.y));
+		const float2 dither = float2(seed & 0xFFFFu, seed >> 16u) / 65535.0;
+
+		const uint mask = (1u << CORTAO_NORMAL_BITS) - 1u;
+		packedData = (asuint(depth) & ~mask) | (CORTAO_EncodeNormal(normalVS, dither) & mask);
+	}
+
+	OUT.Color = float4(asfloat(packedData), 0, 0, 0);
+	return OUT;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Receiver and occluder setup shared by CORTAO and CORTDO
+
+// What the sample at the given position on screen shows, packed depth and normal. Outside of the screen that comes from
+// the wide depth layers, if there are any. hidingDepth is the depth along the view ray of the sample from which on
+// nothing is known: the surface, or the distance a layer is drawn up to where it shows nothing, or no limit for the sky.
+// It is 0 where no data reaches at all.
+uint CORTAO_FetchPacked(float2 sampleTC, float mip, out float hidingDepth)
+{
+	uint packedData = 0u;
+	hidingDepth = 0.0;
+
+	if (all(sampleTC >= 0.0) && all(sampleTC <= 1.0))
+	{
+		packedData = asuint(CORTAOSamp_Packed.SampleLevel(CORTAOSamp_PointBorderSS, sampleTC, mip).x);
+		hidingDepth = 1e30;
+	}
+	else if (CORTAO_WideParams.x > 0.5)
+	{
+		const float2 viewDir = sampleTC * CORTAO_UnprojectParams.xy + CORTAO_UnprojectParams.zw;
+
+		const float2 farTC = viewDir * CORTAO_WideLayer1.xy + 0.5;
+		const float2 nearTC = viewDir * CORTAO_WideLayer0.xy + 0.5;
+
+		if (CORTAO_WideParams.x > 1.5 && all(farTC > 0.0) && all(farTC < 1.0))
+		{
+			packedData = asuint(CORTAOSamp_Wide1.Load(int3(farTC * CORTAO_WideLayer1.w, 0)).x);
+			hidingDepth = CORTAO_WideLayer1.z;
+		}
+		else if (all(nearTC > 0.0) && all(nearTC < 1.0))
+		{
+			packedData = asuint(CORTAOSamp_Wide0.Load(int3(nearTC * CORTAO_WideLayer0.w, 0)).x);
+			hidingDepth = CORTAO_WideLayer0.z;
+		}
+	}
+
+	const float depth = asfloat(packedData);
+	if (depth > 0.0)
+		hidingDepth = depth;
+
+	return packedData;
+}
+
+struct SCORTAOReceiver
+{
+	float  linearDepth;
+	float3 normal;         // View space
+	float3 viewPosition;   // Pushed along the normal to avoid self shadowing
+	float3 viewDirection;
+	float  maxRadius;
+	float  baseMipBias;
+	float  offsetDither;
+	float3 projAxisX;      // Sampling circle in homogeneous texture coordinates
+	float3 projAxisY;
+	float3 projCenter;
+	float3 circleAxisX;    // The same circle in view space, relative to the receiver
+	float3 circleAxisY;
+	float3 tangent;        // Tangent space of the rays
+	float3 bitangent;
+};
+
+struct SCORTAOOccluder
+{
+	float3 direction;      // View space direction from the receiver to the occluder
+	float3 hemiDir;        // The same in the tangent space of the rays
+	float  chord;          // Radius of the occluder as a chord on the unit sphere around the receiver
+};
+
+// Returns false for sky pixels
+bool CORTAO_SetupReceiver(uint2 pixelCoords, out SCORTAOReceiver receiver)
+{
+	receiver = (SCORTAOReceiver)0;
+
+	const float2 texCoords = (float2(pixelCoords) + 0.5) * CORTAO_ScreenSize.zw;
+
+	const float linearDepth = asfloat(asuint(CORTAOSamp_Packed.Load(int3(pixelCoords, 0)).x));
+	if (linearDepth == 0.0)
+		return false;
+
+	const float3 normal = CORTAO_ViewSpaceNormal(int2(pixelCoords));
+	float3 viewPosition = CORTAO_ViewPosition(texCoords, linearDepth);
+
+	// Per pixel variation: an interleaved pattern built from a 4x4 ordered dither matrix. Every 4x4 block holds 16 evenly
+	// spread strata of each value. The 16x16 variant adds a second level, so that every 16x16 block holds all 256 strata.
+	// White noise leaves low frequency blotches behind after filtering, while the box filter passes of CORTAO_Filter
+	// integrate this pattern exactly. The pattern is shifted by the seed, which only changes per frame with the temporal accumulation.
+	static const uint ditherMatrix[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+	const uint seedShift = uint(CORTAO_PrepassParams.y);
+	const uint fine = (ditherMatrix[(pixelCoords.x & 3u) + (pixelCoords.y & 3u) * 4u] + seedShift) & 15u;
+
+	// Without the second level in space all pixels share one of its strata, which the temporal accumulation steps through
+	const uint spatialCoarse = (ditherMatrix[((pixelCoords.x >> 2u) & 3u) + ((pixelCoords.y >> 2u) & 3u) * 4u] + (seedShift >> 4u)) & 15u;
+	const uint coarse = (CORTAO_PatternParams.x > 0.5) ? spatialCoarse : (uint(CORTAO_PatternParams.y) & 15u);
+
+	// Odd multipliers permute the strata, so that the three values are not correlated with each other
+	const float sampleRotation  = (float(fine * 16u + coarse) + 0.5) * (CORTAO_TWO_PI / 256.0);
+	const float offsetDither    = (float(((fine * 7u + 3u) & 15u) * 16u + ((coarse * 11u + 5u) & 15u)) + 0.5) / 256.0;
+	const float tangentRotation = (float(((fine * 11u + 5u) & 15u) * 16u + ((coarse * 7u + 3u) & 15u)) + 0.5) * (CORTAO_TWO_PI / 256.0);
+	const bool  flipWinding     = ((fine * 5u + coarse) & 1u) == 0u;
+
+	// Limit the screen space size of the sampling sphere
+	const float maxRadius = min(CORTAO_RadiusParams.x, linearDepth * CORTAO_RadiusParams.y);
+
+	// The sphere appears larger than its radius when getting closer to it
+	const float apparentRadius = maxRadius * rsqrt(linearDepth * linearDepth - maxRadius * maxRadius);
+	const float circleRadius = apparentRadius * linearDepth;
+
+	const float3 viewDirection = -normalize(viewPosition);
+
+	// The sample pattern gets stretched towards the screen edges
+	const float baseMipBias = log2(apparentRadius * rsqrt(max(viewDirection.z, 1e-4))) + CORTAO_RadiusParams.w;
+
+	// Push the receiver along its normal to avoid self shadowing
+	viewPosition += normal * (CORTAO_RadiusParams.z * linearDepth);
+
+	// View facing sampling circle with a varying rotation and winding
+	float3 right, up;
+	CORTAO_ConstructBasis(viewDirection, right, up);
+	if (flipWinding)
+		right = -right;
+
+	float2 rotation;
+	sincos(sampleRotation, rotation.x, rotation.y);
+	rotation *= circleRadius;
+
+	// Rotated tangent space for the rays
+	float3 t, b;
+	CORTAO_ConstructBasis(normal, t, b);
+	float s, c;
+	sincos(tangentRotation, s, c);
+
+	receiver.linearDepth   = linearDepth;
+	receiver.normal        = normal;
+	receiver.viewPosition  = viewPosition;
+	receiver.viewDirection = viewDirection;
+	receiver.maxRadius     = maxRadius;
+	receiver.baseMipBias   = baseMipBias;
+	receiver.offsetDither  = offsetDither;
+	receiver.circleAxisX   = right * rotation.x - up * rotation.y;
+	receiver.circleAxisY   = right * rotation.y + up * rotation.x;
+	receiver.projAxisX     = CORTAO_Project(receiver.circleAxisX);
+	receiver.projAxisY     = CORTAO_Project(receiver.circleAxisY);
+	receiver.projCenter    = CORTAO_Project(viewPosition);
+	receiver.tangent       = c * t + s * b;
+	receiver.bitangent     = c * b - s * t;
+
+	return true;
+}
+
+// Turns the depth sample with the given index into a circular occluder. Returns false if it doesn't occlude the receiver.
+// Meant to be called with a constant index from an unrolled loop, everything up to the sample offset is constant folded then.
+bool CORTAO_SampleOccluder(SCORTAOReceiver receiver, uint sampleIndex, uint sampleCount, out SCORTAOOccluder occluder)
+{
+	occluder = (SCORTAOOccluder)0;
+
+	// Golden angle spiral, samples are pulled towards the center
+	const float a = float(sampleIndex) * CORTAO_GOLDEN_ANGLE;
+	const float2 spiral = float2(cos(a), sin(a));
+
+	const float skew = 3.5;
+	const float innerRadius = (sampleIndex == 0u) ? 0.0 : pow(float(sampleIndex) / float(sampleCount), skew * 0.5);
+	const float outerRadius = pow((float(sampleIndex) + 1.0) / float(sampleCount), skew * 0.5);
+
+	// The occluder represents the ring the dithered sample can be placed in
+	const float sampleWeight = sqrt(outerRadius * outerRadius - innerRadius * innerRadius);
+	const float sampleMip = log2(outerRadius);
+
+	const float2 sampleOffset = spiral * lerp(innerRadius, outerRadius, receiver.offsetDither);
+
+	// Project the sample on the view facing sampling circle back to the screen
+	const float3 projected = receiver.projAxisX * sampleOffset.x + receiver.projAxisY * sampleOffset.y + receiver.projCenter;
+	const float2 sampleTC = projected.xy / projected.z;
+
+	const float mip = clamp(receiver.baseMipBias + sampleMip, 0.0, CORTAO_OccluderParams.w);
+	float hidingDepth;
+	const uint packedData = CORTAO_FetchPacked(sampleTC, mip, hidingDepth);
+	const float sampleDepth = asfloat(packedData);
+
+	// Occluder position relative to the receiver. Sky and off-screen samples end up outside of the hemisphere.
+	const float3 delta = CORTAO_ViewPosition(sampleTC, sampleDepth) - receiver.viewPosition;
+	const float lengthSqr = dot(delta, delta);
+
+	if (lengthSqr >= receiver.maxRadius * receiver.maxRadius || dot(delta, receiver.normal) <= 0.0)
+		return false;
+
+	const float invLength = rsqrt(lengthSqr);
+	float3 direction = delta * invLength;
+
+	const float3 sampleNormal = CORTAO_DecodeNormal(packedData);
+
+	// Surfaces seen at grazing angles cover less screen area, enlarge their occluders to compensate
+	const float slopeCompensation = rsqrt(max(dot(sampleNormal, receiver.viewDirection), CORTAO_OccluderParams.x));
+	float chord = (receiver.maxRadius * sampleWeight) * (slopeCompensation * invLength);
+
+	if (dot(sampleNormal, direction) < CORTAO_OccluderParams.y)
+	{
+		// Front facing: push the occluder one radius into its surface to avoid self occlusion
+		const float offset = -chord / max(1.0 - chord * chord * 0.5, 0.000001);
+		direction = normalize(sampleNormal * offset + direction);
+	}
+	else
+	{
+		// Back facing: optionally boost the radius to avoid light leaking through thin geometry
+		chord *= lerp(1.0, slopeCompensation, CORTAO_OccluderParams.z);
+	}
+
+	occluder.direction = direction;
+	occluder.hemiDir   = float3(dot(direction, receiver.tangent), dot(direction, receiver.bitangent), dot(direction, receiver.normal));
+	occluder.chord     = chord;
+
+	return true;
+}
+
+// The lookup table stores which rays are blocked for a sphere mapped direction and an occluder radius, 16 rays per channel
+float4 CORTAO_FetchOccluderRays(SCORTAOOccluder occluder)
+{
+	const float2 sphereTC = occluder.hemiDir.xy * rsqrt(max(occluder.hemiDir.z * 8.0 + 8.0, 1e-6)) + 0.5;
+	const float3 lookupTC = float3(sphereTC, occluder.chord * 0.70710678);
+	const float4 rays = CORTAOSamp_Occluder.SampleLevel(CORTAOSamp_PointClampSS, lookupTC, 0);
+
+	// The sphere map is undefined for (0, 0, -1)
+	return (occluder.hemiDir.z > -0.99) ? rays : 0.0;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// CORTAO: counts the rays blocked by the union of all occluders
+
+pixout CORTAO_Sampling_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+	OUT.Color = float4(0.5, 0.5, 0.5, 0);  // Unoccluded
+
+	SCORTAOReceiver receiver;
+	if (!CORTAO_SetupReceiver(uint2(IN.WPos.xy), receiver))
+		return OUT;
+
+	uint rayBits = 0u;
+
+	const uint sampleCount = CORTAO_GetSampleCount();
+
+	[unroll]
+	for (uint i = 0u; i < sampleCount; i++)
+	{
+		SCORTAOOccluder occluder;
+		if (CORTAO_SampleOccluder(receiver, i, sampleCount, occluder))
+			rayBits |= uint(CORTAO_FetchOccluderRays(occluder).x * 65535.0 + 0.5);
+	}
+
+	// Visibility is the fraction of unblocked rays
+	const float visibility = 1.0 - float(countbits(rayBits)) / float(CORTAO_RAY_COUNT);
+
+	// Average direction of the blocked rays, the equivalent of the occluder direction accumulated by SSDO
+	float3 occludedDir = 0;
+	[unroll]
+	for (uint j = 0u; j < CORTAO_RAY_COUNT; j++)
+	{
+		occludedDir += CORTAO_RayDirection(j) * float((rayBits >> j) & 1u);
+	}
+	occludedDir = (receiver.tangent * occludedDir.x + receiver.bitangent * occludedDir.y + receiver.normal * occludedDir.z) / float(CORTAO_RAY_COUNT);
+
+	OUT.Color = CORTAO_EncodeOutput(visibility, mul(CV_InvViewMatr, float4(occludedDir, 0)).xyz);
+	OUT.Color.a = CORTAO_ApplyHeightMapAO(OUT.Color.a, IN.WPos.xy);
+
+	return OUT;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// CORTDO: analytic occluders, with the ray mask resolving their overlap
+
+// Blocked rays as two 32 bit masks
+uint2 CORTDO_OccluderRays(SCORTAOOccluder occluder)
+{
+	const uint4 channels = uint4(CORTAO_FetchOccluderRays(occluder) * 65535.0 + 0.5);
+
+	// Rays in the mask: 16 per channel of the lookup table, selected by runtime flags
+#if %_RT_SAMPLE5
+	return uint2(channels.x | (channels.y << 16u), channels.z | (channels.w << 16u));
+#else
+	#if %_RT_SAMPLE4
+		return uint2(channels.x | (channels.y << 16u), 0u);
+	#else
+		return uint2(channels.x, 0u);
+	#endif
+#endif
+}
+
+// Cosine weighted occlusion of a spherical cap, the "form factor of disks" of SSDO_Sampling: sin^2(a) * cos(theta)
+// for a cap with the angular radius a around a direction at the angle theta to the normal.
+// Caps intersecting the horizon are blended to zero with a C1 continuous approximation of the clipped integral.
+float CORTDO_OccluderAmount(SCORTAOOccluder occluder)
+{
+	const float chord = min(occluder.chord, 1.41421356);
+	const float sinSqr = chord * chord * (1.0 - 0.25 * chord * chord);
+	const float sinAngle = sqrt(sinSqr);
+	const float cosTheta = occluder.hemiDir.z;
+
+	const float clipped = max(cosTheta + sinAngle, 0.0);
+	return (cosTheta >= sinAngle) ? sinSqr * cosTheta : sinAngle * clipped * clipped * 0.25;
+}
+
+// The depth buffer only shows what is free between the camera and the first surface. Where the sample with the given
+// index is off screen nothing is known about its part of the sampling sphere, and where it shows a surface nothing is
+// known about the part behind that surface (the ground below a floating slab seen from above: the slab is an
+// occluder, the space under it could be anything). Returns the rays into those parts: for them "no occluder found"
+// doesn't mean "free", somebody else has to trace them (see r_ssdoCTVoxelHandoff).
+uint2 CORTDO_UnknownRays(SCORTAOReceiver receiver, uint sampleIndex, uint sampleCount)
+{
+	// The same sample position as in CORTAO_SampleOccluder
+	const float a = float(sampleIndex) * CORTAO_GOLDEN_ANGLE;
+	const float2 spiral = float2(cos(a), sin(a));
+
+	const float skew = 3.5;
+	const float innerRadius = (sampleIndex == 0u) ? 0.0 : pow(float(sampleIndex) / float(sampleCount), skew * 0.5);
+	const float outerRadius = pow((float(sampleIndex) + 1.0) / float(sampleCount), skew * 0.5);
+	const float sampleWeight = sqrt(outerRadius * outerRadius - innerRadius * innerRadius);
+	const float sampleMip = log2(outerRadius);
+
+	const float2 sampleOffset = spiral * lerp(innerRadius, outerRadius, receiver.offsetDither);
+
+	const float3 projected = receiver.projAxisX * sampleOffset.x + receiver.projAxisY * sampleOffset.y + receiver.projCenter;
+	const float2 sampleTC = projected.xy / projected.z;
+
+	// The view ray of the sample crosses the sphere around this point of the view facing circle, half a chord to either side
+	const float3 circleDelta = receiver.circleAxisX * sampleOffset.x + receiver.circleAxisY * sampleOffset.y;
+	const float halfChord = receiver.maxRadius * sqrt(saturate(1.0 - dot(sampleOffset, sampleOffset)));
+
+	// The hidden part of the chord, as distances from the circle along the view ray
+	float hiddenNear = -halfChord;
+	const float hiddenFar = halfChord;
+
+	// Outside of the screen everything is hidden, unless a wide depth layer shows that part: then it is like on screen
+	// what lies behind the surface found there, or beyond the distance the layer is drawn up to.
+	const float mip = clamp(receiver.baseMipBias + sampleMip, 0.0, CORTAO_OccluderParams.w);
+	float hidingDepth;
+	CORTAO_FetchPacked(sampleTC, mip, hidingDepth);
+
+	// Linear depth runs along -z in view space
+	const float circleDepth = -(receiver.viewPosition.z + circleDelta.z);
+	const float surface = hidingDepth - circleDepth;
+
+	const bool bHidden = surface < hiddenFar;
+	if (bHidden)
+		hiddenNear = max(surface, hiddenNear);
+
+	uint2 rays = 0u;
+	if (bHidden)
+	{
+		// Two caps along the hidden part. Generous in size: a ray wrongly marked unknown only costs the trace
+		// it would have had without the hand-over, a ray wrongly taken for free is a leak.
+		// What is hidden behind the surface the receiver lies on is below its horizon and drops out.
+		const float3 viewAxis = -receiver.viewDirection;
+		const float hiddenLength = hiddenFar - hiddenNear;
+		const float capRadius = max(receiver.maxRadius * sampleWeight, hiddenLength * 0.25);
+
+		[unroll]
+		for (int side = 0; side < 2; side++)
+		{
+			const float3 delta = circleDelta + viewAxis * (hiddenNear + hiddenLength * (0.25 + 0.5 * float(side)));
+			const float lengthSqr = dot(delta, delta);
+
+			if (lengthSqr > 1e-8 && dot(delta, receiver.normal) > 0.0)
+			{
+				const float invLength = rsqrt(lengthSqr);
+				const float3 direction = delta * invLength;
+
+				SCORTAOOccluder cap;
+				cap.direction = direction;
+				cap.hemiDir   = float3(dot(direction, receiver.tangent), dot(direction, receiver.bitangent), dot(direction, receiver.normal));
+				cap.chord     = min(capRadius * invLength, 1.41421356);
+
+				rays |= CORTDO_OccluderRays(cap);
+			}
+		}
+	}
+
+	return rays;
+}
+
+struct pixout_CORTDO
+{
+	float4 Color : SV_Target0;
+	float4 Masks : SV_Target1;  // rg: rays blocked by occluders on screen, ba: rays the depth buffer can't tell about (16 per channel)
+};
+
+pixout_CORTDO CORTDO_Sampling_PS(vtxOut IN)
+{
+	pixout_CORTDO OUT = (pixout_CORTDO)0;
+	OUT.Color = float4(0.5, 0.5, 0.5, 0);  // Unoccluded
+
+	SCORTAOReceiver receiver;
+	if (!CORTAO_SetupReceiver(uint2(IN.WPos.xy), receiver))
+		return OUT;
+
+	uint2  blockedRays = 0u;
+	uint2  unknownRays = 0u;
+	const bool bWriteMasks = CORTDO_Params.y > 0.5;
+
+	// Every occluder only counts with the fraction of its rays that isn't blocked by a closer one
+	float  occlusion = 0;
+	float3 occlusionDir = 0;
+
+	// Plain sums for the other overlap modes
+	float  amountSum = 0;
+	float3 amountDirSum = 0;
+	float  rayCountSum = 0;
+
+	// The samples are ordered by their distance on screen, so closer occluders tend to come first
+	const uint sampleCount = CORTAO_GetSampleCount();
+
+	[unroll]
+	for (uint i = 0u; i < sampleCount; i++)
+	{
+		SCORTAOOccluder occluder;
+		if (CORTAO_SampleOccluder(receiver, i, sampleCount, occluder))
+		{
+			const float amount = CORTDO_OccluderAmount(occluder);
+
+			const uint2 rays = CORTDO_OccluderRays(occluder);
+			const uint2 newRays = rays & ~blockedRays;
+			blockedRays |= rays;
+
+			// Occluders smaller than the spacing of the rays can't be tested for overlap
+			const float rayCount = float(countbits(rays.x) + countbits(rays.y));
+			const float uncovered = (rayCount > 0.0) ? float(countbits(newRays.x) + countbits(newRays.y)) / rayCount : 1.0;
+
+			occlusion    += amount * uncovered;
+			occlusionDir += occluder.direction * (amount * uncovered);
+
+			amountSum    += amount;
+			amountDirSum += occluder.direction * amount;
+			rayCountSum  += rayCount;
+		}
+
+		if (bWriteMasks)
+			unknownRays |= CORTDO_UnknownRays(receiver, i, sampleCount);
+	}
+
+	if (CORTDO_Params.x < 0.5)
+	{
+		// No overlap handling: sum of all occluders like SSDO
+		occlusion    = amountSum;
+		occlusionDir = amountDirSum;
+	}
+	else if (CORTDO_Params.x > 1.5)
+	{
+		// Global overlap: rays blocked by the union of the occluders vs. the sum of the rays blocked by each of them
+		const float unionScale = (rayCountSum > 0.0) ? float(countbits(blockedRays.x) + countbits(blockedRays.y)) / rayCountSum : 1.0;
+		occlusion    = amountSum * unionScale;
+		occlusionDir = amountDirSum * unionScale;
+	}
+
+	// Keep the direction consistent with the clamped amount
+	const float clampScale = (occlusion > 1.0) ? 1.0 / occlusion : 1.0;
+
+	OUT.Color = CORTAO_EncodeOutput(1.0 - saturate(occlusion), mul(CV_InvViewMatr, float4(occlusionDir * clampScale, 0)).xyz);
+	OUT.Color.a = CORTAO_ApplyHeightMapAO(OUT.Color.a, IN.WPos.xy);
+
+	// Only the first 32 rays fit, the hand-over to the voxel GI asks for that ray count
+	OUT.Masks = float4(blockedRays.x & 0xFFFFu, blockedRays.x >> 16u, unknownRays.x & 0xFFFFu, unknownRays.x >> 16u) / 65535.0;
+
+	return OUT;
+}
+
+technique CORTAO_Prepass
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_Prepass_PS();
+  }
+}
+
+technique CORTAO_PrepassMip
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_PrepassMip_PS();
+  }
+}
+
+technique CORTAO_WidePrepass
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_WidePrepass_PS();
+  }
+}
+
+technique CORTAO_Sampling
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_Sampling_PS();
+  }
+}
+
+technique CORTDO_Sampling
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTDO_Sampling_PS();
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Filter pass: 4x4 box blur weighted by the depth (slope compensated) and normal differences. The dense pass covers
+// the 4x4 interleaved sampling pattern, the wide pass in front of it extends that to the 16x16 pattern.
+
+float4 CORTAO_FilterParams;     // x: pass selector (> 2: wide pass, otherwise dense pass), y: depth sensitivity, z: normal sensitivity
+
+Texture2D<float4>  CORTAOFilt_Source : register(t0);
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Occlusion of the detail in normal maps.
+//
+// The occluders only know the geometry in the depth buffer, where a normal mapped wall is flat. But a surface element
+// that the normal map tilts against the geometry looks partly into that geometry: of the cosine weighted hemisphere
+// around the shading normal, the half space of the geometry normal leaves (1 + cos(angle between them)) / 2 visible.
+// That is the term the native SSDO shows by accident, as self occlusion of the flat surface against the tilted normal.
+// It is applied to the final result only, after the filters, which would blur it away.
+
+float4 CORTAO_DetailParams;     // x: strength (1: analytic amount, 0: off)
+
+Texture2D<float4>  CORTAODetail_Norms : register(t7);
+
+// Position of the center of a pixel relative to the camera, in the axes of the world
+float3 CORTAO_CameraRelativePosition(int2 pixelCoords, float normalizedDepth)
+{
+	return mul(CV_ScreenToWorldBasis, float4((float2(pixelCoords) + 0.5) * normalizedDepth, normalizedDepth, 0.0));
+}
+
+// Cosine between the shading normal and the plane through the center spanned by the two vectors, facing the camera.
+// -1 if the vectors don't span a plane.
+float CORTAO_PlaneCosine(float3 alongX, float3 alongY, float3 center, float3 shadingNormal)
+{
+	float3 planeNormal = cross(alongY, alongX);
+	const float lengthSquared = dot(planeNormal, planeNormal);
+	if (lengthSquared <= 0.0)
+		return -1.0;
+
+	planeNormal *= (dot(planeNormal, center) > 0.0 ? -1.0 : 1.0) * rsqrt(lengthSquared);
+	return dot(planeNormal, shadingNormal);
+}
+
+half4 CORTAO_ApplyNormalDetail(half4 encoded, int2 pixelCoords)
+{
+	if (CORTAO_DetailParams.x <= 0.0)
+		return encoded;
+
+	const float depth = CORTAOSamp_LinZ.Load(int3(pixelCoords, 0)).x;
+	if (depth >= 1.0)
+		return encoded;
+
+	// Normal of the geometry from the depth buffer. Per axis a side counts if its two pixels continue to the center in
+	// a straight line, which rules out the far side of an edge. On a crease both sides do, and the pixel lies in the
+	// planes of both faces. So every combination of sides gives a candidate plane, and the one that agrees best with
+	// the shading normal is the surface the pixel belongs to: only a tilt that none of the surrounding geometry
+	// explains comes from the normal map.
+	const float depthL1 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(-1, 0), 0)).x;
+	const float depthL2 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(-2, 0), 0)).x;
+	const float depthR1 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(1, 0), 0)).x;
+	const float depthR2 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(2, 0), 0)).x;
+	const float depthU1 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(0, -1), 0)).x;
+	const float depthU2 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(0, -2), 0)).x;
+	const float depthD1 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(0, 1), 0)).x;
+	const float depthD2 = CORTAOSamp_LinZ.Load(int3(pixelCoords + int2(0, 2), 0)).x;
+
+	// Relative to the depth. A plane seen at a grazing angle stays far below this.
+	const float tolerance = 0.001 * depth;
+	const bool validL = abs(2.0 * depthL1 - depthL2 - depth) < tolerance;
+	const bool validR = abs(2.0 * depthR1 - depthR2 - depth) < tolerance;
+	const bool validU = abs(2.0 * depthU1 - depthU2 - depth) < tolerance;
+	const bool validD = abs(2.0 * depthD1 - depthD2 - depth) < tolerance;
+
+	const float3 center = CORTAO_CameraRelativePosition(pixelCoords, depth);
+	const float3 alongL = center - CORTAO_CameraRelativePosition(pixelCoords + int2(-1, 0), depthL1);
+	const float3 alongR = CORTAO_CameraRelativePosition(pixelCoords + int2(1, 0), depthR1) - center;
+	const float3 alongU = center - CORTAO_CameraRelativePosition(pixelCoords + int2(0, -1), depthU1);
+	const float3 alongD = CORTAO_CameraRelativePosition(pixelCoords + int2(0, 1), depthD1) - center;
+
+	const float3 shadingNormal = DecodeGBufferNormal(CORTAODetail_Norms.Load(int3(pixelCoords, 0)));
+
+	float bestCosine = -1.0;
+	if (validL && validU) bestCosine = max(bestCosine, CORTAO_PlaneCosine(alongL, alongU, center, shadingNormal));
+	if (validR && validU) bestCosine = max(bestCosine, CORTAO_PlaneCosine(alongR, alongU, center, shadingNormal));
+	if (validL && validD) bestCosine = max(bestCosine, CORTAO_PlaneCosine(alongL, alongD, center, shadingNormal));
+	if (validR && validD) bestCosine = max(bestCosine, CORTAO_PlaneCosine(alongR, alongD, center, shadingNormal));
+
+	// No plane at all (thin features), or one facing away
+	if (bestCosine <= 0.0)
+		return encoded;
+
+	const float cosAngle = saturate(bestCosine);
+
+	// Normal maps don't tilt a surface by more than about 60 degrees. A larger angle means the normal of the geometry
+	// is wrong (a pixel on a silhouette for example), so the term fades out there.
+	const float reliability = saturate((cosAngle - 0.3) / 0.2);
+	const float detailVisibility = saturate(1.0 - CORTAO_DetailParams.x * (1.0 - cosAngle) * 0.5 * reliability);
+
+	// The obscurance is 1 - sqrt(visibility), see CORTAO_EncodeOutput
+	encoded.a = 1.0 - (1.0 - encoded.a) * sqrt(detailVisibility);
+
+	return encoded;
+}
+
+float CORTAO_FilterDepth(int2 pixelCoords)
+{
+	return asfloat(asuint(CORTAOSamp_Packed.Load(int3(pixelCoords, 0)).x));
+}
+
+pixout CORTAO_Filter_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const int2 pixelCoords = int2(IN.WPos.xy);
+	const uint centerData = asuint(CORTAOSamp_Packed.Load(int3(pixelCoords, 0)).x);
+
+	float4 valueSum = CORTAOFilt_Source.Load(int3(pixelCoords, 0));
+	OUT.Color = valueSum;
+	if (centerData == 0u)
+		return OUT;
+
+	const float centerDepth = asfloat(centerData);
+	const float invCenterDepth = 1.0 / centerDepth;
+	const int2 centerNormal = CORTAO_UnpackNormalBits(centerData);
+
+	// Relative depth slope, taken from the side with the smaller difference to stay on the same surface
+	const float2 slopeNeg = centerDepth - float2(CORTAO_FilterDepth(pixelCoords + int2(-1, 0)), CORTAO_FilterDepth(pixelCoords + int2(0, -1)));
+	const float2 slopePos = float2(CORTAO_FilterDepth(pixelCoords + int2(1, 0)), CORTAO_FilterDepth(pixelCoords + int2(0, 1))) - centerDepth;
+	const float2 slope = float2(abs(slopeNeg.x) < abs(slopePos.x) ? slopeNeg.x : slopePos.x,
+	                            abs(slopeNeg.y) < abs(slopePos.y) ? slopeNeg.y : slopePos.y) * invCenterDepth;
+
+	// Wide pass: taps at -6, -2, 2, 6. Dense pass: taps at -1..2.
+	const bool widePass = CORTAO_FilterParams.x > 2.0;
+	const int tapSpacing = widePass ? 4 : 1;
+	const int firstTap = widePass ? -6 : -1;
+
+	valueSum = 0;
+	float weightSum = 0.0;
+
+	[unroll]
+	for (int i = 0; i < 16; i++)
+	{
+		const int2 offset = int2(i & 3, i >> 2) * tapSpacing + firstTap;
+
+		// Taps outside of the screen and on the sky have a depth of 0 and get no weight
+		const uint tapData = asuint(CORTAOSamp_Packed.Load(int3(pixelCoords + offset, 0)).x);
+
+		const float depthError = abs(asfloat(tapData) * invCenterDepth - 1.0 - dot(slope, float2(offset)));
+
+		// The packed normals are dithered by up to one unit per component, which must not affect the weights
+		const int2 normalDelta = CORTAO_UnpackNormalBits(tapData) - centerNormal;
+		const float normalError = float(max(dot(normalDelta, normalDelta) - 2, 0));
+
+		const float weight = exp2(-(depthError * CORTAO_FilterParams.y + normalError * CORTAO_FilterParams.z));
+
+		valueSum += CORTAOFilt_Source.Load(int3(pixelCoords + offset, 0)) * weight;
+		weightSum += weight;
+	}
+
+	OUT.Color = CORTAO_ApplyNormalDetail(valueSum / weightSum, pixelCoords);
+	return OUT;
+}
+
+technique CORTAO_Filter
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_Filter_PS();
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Temporal pass: blends the filtered result of this frame with the accumulated history, the way the temporal anti
+// aliasing of the engine does it (PostAA_PS in PostAA.cfx): the history is fetched where the surface was in the
+// previous frame and clipped against what the neighborhood of the current frame allows. Nothing is compared with
+// the previous frame itself, so there is no depth to keep, and a moving object takes its occlusion along.
+//
+// Two things differ from the anti aliasing, as there is no jitter here and the input is a filtered estimate:
+// - the neighborhood is the block of the 4x4 sampling pattern in the input of the last filter pass, where the noise
+//   of the pattern is still present. Its deviation says how far the estimate of this frame can be off, which is how
+//   far the history may be away from it.
+// - the depth is not dilated for the reprojection. That keeps anti aliased silhouettes together, here it would only
+//   hand the pixels next to an edge the history of the other surface.
+
+Texture2D<float4>  CORTAOTemp_History   : register(t5);
+Texture2D<float4>  CORTAOTemp_Noisy     : register(t6);
+Texture2D<float4>  CORTAOTemp_VelObj    : register(t8);
+SamplerState       CORTAOTemp_LinearClampSS : register(s2);  //LinearClamp
+
+struct pixout_cortaoTemporal
+{
+	float4 Color   : SV_Target0;
+	float4 History : SV_Target1;
+};
+
+// World position of the center of a pixel. ReconstructWorldPos() takes integer coordinates, which refer to its corner.
+float3 CORTAO_WorldPosition(int2 pixelCoords, float normalizedDepth)
+{
+	return mul(CV_ScreenToWorldBasis, float4((float2(pixelCoords) + 0.5) * normalizedDepth, normalizedDepth, 1.0));
+}
+
+// Direction and visibility. The visibility itself gets averaged rather than its encoding (the obscurance is
+// 1 - sqrt(visibility), see CORTAO_EncodeOutput), which would darken noisy areas. The history is stored this way.
+float4 CORTAO_TemporalDecode(float4 encoded)
+{
+	return float4(encoded.rgb, (1.0 - encoded.a) * (1.0 - encoded.a));
+}
+
+float4 CORTAO_TemporalEncode(float4 value)
+{
+	return float4(value.rgb, 1.0 - sqrt(saturate(value.a)));
+}
+
+// Catmull-Rom filtered history from bilinear lookups, without the 4 corner texels (FilterHistory of the temporal AA).
+// Bilinear filtering alone blurs the history a little more with every frame the camera moves.
+float4 CORTAO_FilterHistory(float2 texCoords)
+{
+	const float2 samplePos = texCoords * CORTAO_ScreenSize.xy;
+	const float2 tc1 = floor(samplePos - 0.5) + 0.5;
+	const float2 f = samplePos - tc1;
+	const float2 f2 = f * f;
+	const float2 f3 = f * f2;
+
+	const float2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+	const float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+	const float2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+	const float2 w3 = 0.5 * f3 - 0.5 * f2;
+
+	const float2 w12 = w1 + w2;
+	const float2 tc0 = (tc1 - 1.0) * CORTAO_ScreenSize.zw;
+	const float2 tc3 = (tc1 + 2.0) * CORTAO_ScreenSize.zw;
+	const float2 tc12 = (tc1 + w2 / w12) * CORTAO_ScreenSize.zw;
+
+	const float weightT = w12.x * w0.y;
+	const float weightL = w0.x * w12.y;
+	const float weightC = w12.x * w12.y;
+	const float weightR = w3.x * w12.y;
+	const float weightB = w12.x * w3.y;
+
+	float4 filtered = CORTAOTemp_History.SampleLevel(CORTAOTemp_LinearClampSS, float2(tc12.x, tc0.y), 0) * weightT;
+	filtered += CORTAOTemp_History.SampleLevel(CORTAOTemp_LinearClampSS, float2(tc0.x, tc12.y), 0) * weightL;
+	filtered += CORTAOTemp_History.SampleLevel(CORTAOTemp_LinearClampSS, float2(tc12.x, tc12.y), 0) * weightC;
+	filtered += CORTAOTemp_History.SampleLevel(CORTAOTemp_LinearClampSS, float2(tc3.x, tc12.y), 0) * weightR;
+	filtered += CORTAOTemp_History.SampleLevel(CORTAOTemp_LinearClampSS, float2(tc12.x, tc3.y), 0) * weightB;
+
+	return saturate(filtered / (weightT + weightL + weightC + weightR + weightB));
+}
+
+// How far the history has to move towards the current value to get inside of the box around it, as a fraction of
+// the way (ClipHistory of the temporal AA, for a box that is centered at the current value)
+float CORTAO_ClipHistory(float4 history, float4 current, float4 extents)
+{
+	const float4 fraction = 1.0 - extents / max(abs(current - history), 1e-6);
+	return saturate(max(max(fraction.x, fraction.y), max(fraction.z, fraction.w)));
+}
+
+pixout_cortaoTemporal CORTAO_Temporal_PS(vtxOut IN)
+{
+	pixout_cortaoTemporal OUT = (pixout_cortaoTemporal)0;
+
+	const int2 pixelCoords = int2(IN.WPos.xy);
+	const float depth = CORTAOSamp_LinZ.Load(int3(pixelCoords, 0)).x;
+
+	float4 result = CORTAO_TemporalDecode(CORTAOFilt_Source.Load(int3(pixelCoords, 0)));
+
+	if (depth < 1.0 && CORTAO_TemporalParams.z > 0.5)
+	{
+		const float2 texCoords = (float2(pixelCoords) + 0.5) * CORTAO_ScreenSize.zw;
+
+		// Where the camera alone puts this surface point in the previous frame
+		const float4 prevClip = mul(CV_PrevViewProjMatr, float4(CORTAO_WorldPosition(pixelCoords, depth), 1.0));
+		float2 prevTC = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
+		bool onScreen = prevClip.w > 0.0;
+
+		// Objects that move write their own motion
+		const float2 objectVelocity = CORTAOTemp_VelObj.Load(int3(pixelCoords, 0)).xy;
+		if (objectVelocity.x != 0.0)
+		{
+			prevTC = texCoords + DecodeMotionVector(objectVelocity);
+			onScreen = true;
+		}
+
+		if (onScreen && all(prevTC > 0.0) && all(prevTC < 1.0))
+		{
+			float4 history = CORTAO_FilterHistory(prevTC);
+
+			// Deviation over the taps of the dense pass of CORTAO_Filter_PS, before that pass removed the noise
+			float4 sum = 0;
+			float4 sumOfSquares = 0;
+
+			[unroll]
+			for (int i = 0; i < 16; i++)
+			{
+				const int2 offset = int2(i & 3, i >> 2) - 1;
+				const float4 tap = CORTAO_TemporalDecode(CORTAOTemp_Noisy.Load(int3(pixelCoords + offset, 0)));
+				sum += tap;
+				sumOfSquares += tap * tap;
+			}
+
+			const float4 mean = sum / 16.0;
+			const float4 deviation = sqrt(max(sumOfSquares / 16.0 - mean * mean, 0.0));
+
+			// The box is centered at the filtered value, which respects the edges, and at least as large as a step
+			// of the 8 bit input
+			const float4 extents = deviation * CORTAO_TemporalParams.y + 1.0 / 255.0;
+			history = lerp(history, result, CORTAO_ClipHistory(history, result, extents));
+
+			result = lerp(history, result, CORTAO_TemporalParams.x);
+		}
+	}
+
+	// The history stays free of the detail term, it would be applied again every frame otherwise
+	OUT.Color = CORTAO_ApplyNormalDetail(CORTAO_TemporalEncode(result), pixelCoords);
+	OUT.History = result;
+
+	return OUT;
+}
+
+technique CORTAO_Temporal
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = CORTAO_Temporal_PS();
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Reference: cosine distributed rays marched through the depth buffer, averaged over many frames.
+// The depth buffer only knows the closest surface per pixel, so every surface is assumed to have a fixed thickness.
+
+pixout SSDORef_Sampling_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+	OUT.Color = float4(0, 0, 0, 1);  // xyz: mean direction of the blocked rays (world space), w: visibility
+
+	const uint2 pixelCoords = uint2(IN.WPos.xy);
+	const float2 texCoords = (float2(pixelCoords) + 0.5) * CORTAO_ScreenSize.zw;
+
+	const float linearDepth = asfloat(asuint(CORTAOSamp_Packed.Load(int3(pixelCoords, 0)).x));
+	if (linearDepth == 0.0)
+		return OUT;
+
+	// Same receiver setup as the fast methods
+	const float3 normal = CORTAO_ViewSpaceNormal(int2(pixelCoords));
+	const float maxRadius = min(CORTAO_RadiusParams.x, linearDepth * CORTAO_RadiusParams.y);
+	const float bias = CORTAO_RadiusParams.z * linearDepth;
+	const float3 origin = CORTAO_ViewPosition(texCoords, linearDepth) + normal * bias;
+
+	float3 tangent, bitangent;
+	CORTAO_ConstructBasis(normal, tangent, bitangent);
+
+	const uint2 seed16 = uint2(CORTAO_PrepassParams.yz);
+	uint random = CORTAO_NextRandom(CORTAO_Seed(pixelCoords) ^ (seed16.x | (seed16.y << 16u)));
+
+	float  hitCount = 0;
+	float3 hitDir = 0;
+
+	[loop]
+	for (uint rayIndex = 0u; rayIndex < SSDOREF_RAY_COUNT; rayIndex++)
+	{
+		random = CORTAO_NextRandom(random);
+		const float randomRadius = float(random) * 2.3283064365386963e-10;
+		random = CORTAO_NextRandom(random);
+		const float randomAngle = float(random) * 2.3283064365386963e-10;
+		random = CORTAO_NextRandom(random);
+		const float randomStep = float(random) * 2.3283064365386963e-10;
+
+		// Uniform on the projected disk (stratified by radius), which is cosine distributed on the hemisphere
+		const float radiusSqr = (float(rayIndex) + randomRadius) / float(SSDOREF_RAY_COUNT);
+		float sinAngle, cosAngle;
+		sincos(randomAngle * CORTAO_TWO_PI, sinAngle, cosAngle);
+		const float3 direction = (tangent * cosAngle + bitangent * sinAngle) * sqrt(radiusSqr) + normal * sqrt(1.0 - radiusSqr);
+
+		bool hit = false;
+
+		[loop]
+		for (uint stepIndex = 0u; stepIndex < SSDOREF_STEP_COUNT; stepIndex++)
+		{
+			const float distance = maxRadius * (float(stepIndex) + randomStep) / float(SSDOREF_STEP_COUNT);
+			const float3 position = origin + direction * distance;
+
+			// Rays leaving the view don't hit anything
+			if (position.z > -0.001)
+				break;
+
+			const float3 projected = CORTAO_Project(position);
+			const float2 sampleTC = projected.xy / projected.z;
+			if (any(sampleTC < 0.0) || any(sampleTC >= 1.0))
+				break;
+
+			const int2 sampleCoords = int2(sampleTC * CORTAO_ScreenSize.xy);
+			const float sampleDepth = asfloat(asuint(CORTAOSamp_Packed.Load(int3(sampleCoords, 0)).x));
+
+			if (sampleDepth > 0.0)
+			{
+				// Height of the ray above the tangent plane of the surface visible at this pixel. Comparing against the plane
+				// instead of the depth keeps surfaces seen at grazing angles from occluding themselves.
+				const float3 surfacePosition = position * (sampleDepth / -position.z);
+				const float3 surfaceNormal = CORTAO_ViewSpaceNormal(sampleCoords);
+				const float height = dot(position - surfacePosition, surfaceNormal);
+
+				if (height < -(0.02 * distance + bias) && height > -SSDORef_Params.x)
+				{
+					hit = true;
+					break;
+				}
+			}
+		}
+
+		if (hit)
+		{
+			hitCount += 1.0;
+			hitDir += direction;
+		}
+	}
+
+	const float4 current = float4(mul(CV_InvViewMatr, float4(hitDir, 0)).xyz, float(SSDOREF_RAY_COUNT) - hitCount) / float(SSDOREF_RAY_COUNT);
+	const float4 previous = SSDORef_Accum.Load(int3(pixelCoords, 0));
+
+	OUT.Color = lerp(previous, current, SSDORef_Params.y);
+	return OUT;
+}
+
+pixout SSDORef_Resolve_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const float4 accumulated = SSDORef_Accum.Load(int3(IN.WPos.xy, 0));
+	OUT.Color = CORTAO_EncodeOutput(accumulated.w, accumulated.xyz);
+
+	return OUT;
+}
+
+technique SSDORef_Sampling
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = SSDORef_Sampling_PS();
+  }
+}
+
+technique SSDORef_Resolve
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = SSDORef_Resolve_PS();
+  }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// r_ssdoDebug: shows the directional occlusion buffer instead of the final image
+
+float4 SSDO_DebugParams;      // x: mode, y: ambient amount, zw: source pixels per output pixel
+
+Texture2D<float4>  SSDODebug_Source : register(t5);
+Texture2D<float4>  SSDODebug_VoxelGI : register(t6);
+Texture2D<float4>  SSDODebug_Wide0 : register(t7);
+Texture2D<float4>  SSDODebug_Wide1 : register(t8);
+
+pixout SSDO_DebugView_PS(vtxOut IN)
+{
+	pixout OUT = (pixout)0;
+
+	const int2 sourceCoords = int2(IN.WPos.xy * SSDO_DebugParams.zw);
+	const float4 occlusionData = SSDODebug_Source.Load(int3(sourceCoords, 0));
+	const float mode = SSDO_DebugParams.x;
+
+	// Visibility as tiled shading applies it to the ambient diffuse lighting
+	float visibility = saturate(1.0 - occlusionData.a * SSDO_DebugParams.y);
+	visibility *= visibility;
+
+	OUT.Color = float4(visibility, visibility, visibility, 1);
+
+	if (mode > 1.5)
+		OUT.Color.rgb = occlusionData.rgb;
+
+	if (mode > 2.5)
+	{
+		// World position as a 24 bit fixed point number per axis (4096 m range, 1/4096 m steps), one byte per mode.
+		// Lets an offline ray tracer compute the true occlusion of a scene with known geometry for every pixel.
+		const float depth = CORTAOSamp_LinZ.Load(int3(sourceCoords, 0)).x;
+		const float3 scaled = CORTAO_WorldPosition(sourceCoords, depth) / 4096.0;
+
+		float3 byteValue = floor(frac(scaled) * 256.0);
+		if (mode > 3.5)
+			byteValue = floor(frac(scaled * 256.0) * 256.0);
+		if (mode > 4.5)
+			byteValue = floor(frac(scaled * 65536.0) * 256.0);
+
+		// Sky has no position
+		OUT.Color.rgb = (depth < 1.0) ? byteValue / 255.0 : 0.0;
+	}
+
+	if (mode > 5.5)
+		OUT.Color.rgb = CORTAOSamp_Norms.Load(int3(sourceCoords, 0)).rgb;
+	if (mode > 8.5)
+		OUT.Color.rgb = 0.5;
+	if (mode > 9.5)
+		OUT.Color.rgb = saturate(SSDODebug_VoxelGI.Load(int3(sourceCoords, 0)).x);
+	// At half the brightness: the voxel GI outputs more than 1 where it overshoots
+	if (mode > 10.5)
+		OUT.Color.rgb = saturate(SSDODebug_VoxelGI.Load(int3(sourceCoords, 0)).x * 0.5);
+
+	// r_ssdoDebug 12 and 13: the near and the far layer of r_ssdoCTWideDepth, stretched over the screen.
+	// Depth with 16 m as white, red where the layer shows nothing within its distance.
+	if (mode > 11.5)
+	{
+		float2 sourceSize, layerSize;
+		SSDODebug_Source.GetDimensions(sourceSize.x, sourceSize.y);
+		const float2 tc = IN.WPos.xy * SSDO_DebugParams.zw / sourceSize;
+
+		float depth;
+		if (mode > 12.5)
+		{
+			SSDODebug_Wide1.GetDimensions(layerSize.x, layerSize.y);
+			depth = SSDODebug_Wide1.Load(int3(tc * layerSize, 0)).x;
+		}
+		else
+		{
+			SSDODebug_Wide0.GetDimensions(layerSize.x, layerSize.y);
+			depth = SSDODebug_Wide0.Load(int3(tc * layerSize, 0)).x;
+		}
+
+		OUT.Color.rgb = (depth > 0.0) ? saturate(depth / 16.0) : float3(1, 0, 0);
+	}
+
+	// r_ssdoDebug 14: the depth of the screen on the same scale. 15 and 16: the near and the far layer looked up the
+	// way the sampling does it. Where a layer shows something, all three have to agree.
+	if (mode > 13.5)
+	{
+		float2 sourceSize;
+		SSDODebug_Source.GetDimensions(sourceSize.x, sourceSize.y);
+
+		float depth = CORTAOSamp_LinZ.Load(int3(sourceCoords, 0)).x;
+		depth = (depth < 1.0) ? depth * CV_NearFarClipDist.y : 0.0;
+
+		if (mode > 14.5)
+		{
+			const float2 viewDir = (float2(sourceCoords) + 0.5) / sourceSize * CORTAO_UnprojectParams.xy + CORTAO_UnprojectParams.zw;
+			const float4 layer = (mode > 15.5) ? CORTAO_WideLayer1 : CORTAO_WideLayer0;
+			const int3 layerCoords = int3((viewDir * layer.xy + 0.5) * layer.w, 0);
+
+			if (mode > 15.5)
+				depth = SSDODebug_Wide1.Load(layerCoords).x;
+			else
+				depth = SSDODebug_Wide0.Load(layerCoords).x;
+		}
+
+		OUT.Color.rgb = (depth > 0.0) ? saturate(depth / 16.0) : float3(1, 0, 0);
+	}
+
+	return OUT;
+}
+
+technique SSDO_DebugView
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = SSDO_DebugView_PS();
+  }
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////

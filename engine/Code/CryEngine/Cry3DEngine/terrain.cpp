@@ -77,7 +77,21 @@ void CTerrain::CheckVis(const SRenderingPassInfo& passInfo, FrustumMaskType pass
 	FUNCTION_PROFILER_3DENGINE;
 
 	if (!Get3DEngine()->m_bSunShadowsFromTerrain)
-		passCullMask &= kPassCullMainMask;
+	{
+		// The wide depth views (r_ssdoCTWideDepth) are no shadow maps, the terrain around the screen occludes like anything else
+		FrustumMaskType keepMask = kPassCullMainMask;
+		if (const std::vector<SRenderingPassInfo>* pShadowPasses = passInfo.GetShadowPasses())
+		{
+			for (uint32 n = 0, passId = 1, l = (uint32)pShadowPasses->size(); n < l; ++n, ++passId)
+			{
+				const ShadowMapFrustum* pFr = pShadowPasses->at(n).GetIRenderView()->GetShadowFrustumOwner();
+				if (pFr && pFr->m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+					keepMask |= FMBIT(passId);
+			}
+		}
+
+		passCullMask &= keepMask;
+	}
 
 	if (passInfo.IsGeneralPass())
 		m_fDistanceToSectorWithWater = OCEAN_IS_VERY_FAR_AWAY;
