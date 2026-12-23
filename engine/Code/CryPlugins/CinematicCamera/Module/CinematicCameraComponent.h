@@ -1275,6 +1275,13 @@ public:
 	//! at the end of the load, so what we saved before it is stale) and forgets which LUT files
 	//! are uploaded, so the first frame of the new level re-applies everything from scratch.
 	static void OnLevelLoaded();
+
+	//! The engine is quitting (ESYSTEM_EVENT_FAST_SHUTDOWN / FULL_SHUTDOWN). From here on the
+	//! renderer may already have dropped its post-effect manager and its render thread while
+	//! level-unload events and component shutdowns still arrive, so nothing may reach into render
+	//! state any more: IsLevelReady() answers false and the LUT slots are forgotten, not released.
+	static void OnEngineShutdown();
+	static bool IsEngineShuttingDown() { return s_bEngineShuttingDown; }
 	bool IsExposureEnabled() const { return m_exposure.bEnableExposure; }
 
 	//! The scene-referred switch, read by the sibling CineCam Grade component so it can say why a
@@ -1627,4 +1634,5 @@ private:
 	static CCinematicCameraComponent* s_pEditorPreviewOwner;
 	//! Every live cinematic camera component. Main-thread only (entity lifecycle), no locking.
 	static std::vector<CCinematicCameraComponent*> s_all;
+	static bool s_bEngineShuttingDown;
 };

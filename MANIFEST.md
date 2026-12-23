@@ -1,11 +1,15 @@
-# Sync manifest
+﻿# Sync manifest
 
 Baseline : main @ a34100a9 (pristine CRYENGINE 5.7.1)
-Dev      : dev @ 63eaa52a
-Synced   : 2026-12-20 13:23
+Dev      : dev @ 5082e112
+Synced   : 2026-12-24 02:28
 
 ## Commits (newest first)
 
+- 5082e112 fix: CineCam crash on quit after a level was loaded
+- 768579fd feat: asset browser thumbnail fix and studio composition
+- 50f34dbf feat: add the CrythonNative Sandbox plugin
+- aca29756 feat: add Meld Decal to CryDefaultEntities
 - 63eaa52a feat: integrate CORTDO (CTDO) svogi-handoff with wide depth
 - 4d79b818 docs: point CryPhoneTracker at the renamed phonetracker repo
 - c9e6c206 !B (Sandbox) Repaint the colour overlay on every settled move.
@@ -496,6 +500,10 @@ Synced   : 2026-12-20 13:23
 - A	Code/CryPlugins/CinematicCamera/docs/SceneReferredExport.md
 - A	Code/CryPlugins/CinematicCamera/docs/SceneReferredLook.md
 - M	Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
+- A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp
+- A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h
+- A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.cpp
+- A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.h
 - M	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Geometry/BaseMeshComponent.h
 - A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Geometry/ITerrainPlateCommit.h
 - M	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Geometry/StaticMeshComponent.cpp
@@ -503,6 +511,7 @@ Synced   : 2026-12-20 13:23
 - A	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Geometry/TerrainPlateComponent.h
 - M	Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Lights/EnvironmentProbeComponent.h
 - M	Code/CryPlugins/CryDefaultEntities/Module/PluginDll.cpp
+- M	Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files
 - A	Code/CryPlugins/CryPhoneTracker/Module/CMakeLists.txt
 - A	Code/CryPlugins/CryPhoneTracker/Module/PhoneTrackerComponent.cpp
 - A	Code/CryPlugins/CryPhoneTracker/Module/PhoneTrackerComponent.h
@@ -521,12 +530,18 @@ Synced   : 2026-12-20 13:23
 - A	Code/Libs/tinyexr/streamreader.hh
 - A	Code/Libs/tinyexr/tinyexr.h
 - A	Code/Libs/tinyexr/tinyexr_impl.cpp
+- M	Code/Sandbox/EditorQt/AssetSystem/MaterialType.cpp
+- M	Code/Sandbox/EditorQt/AssetSystem/MeshType.cpp
+- M	Code/Sandbox/EditorQt/AssetSystem/SkeletonType.cpp
+- M	Code/Sandbox/EditorQt/AssetSystem/SkinnedMeshType.cpp
 - M	Code/Sandbox/EditorQt/CMakeLists.txt
 - M	Code/Sandbox/EditorQt/GameEngine.cpp
 - M	Code/Sandbox/EditorQt/GameExporter.cpp
 - M	Code/Sandbox/EditorQt/LevelEditor/LevelEditorViewport.cpp
 - M	Code/Sandbox/EditorQt/LevelEditor/LevelEditorViewport.h
 - M	Code/Sandbox/EditorQt/Objects/EntityObject.cpp
+- M	Code/Sandbox/EditorQt/QT/Widgets/QPreviewWidget.cpp
+- M	Code/Sandbox/EditorQt/QT/Widgets/QPreviewWidget.h
 - M	Code/Sandbox/EditorQt/Terrain/Heightmap.cpp
 - M	Code/Sandbox/EditorQt/Terrain/TerrainCommands.cpp
 - M	Code/Sandbox/EditorQt/Terrain/TerrainEditor.cpp
@@ -551,6 +566,66 @@ Synced   : 2026-12-20 13:23
 - A	Code/Sandbox/Plugins/CinematicCameraEditor/CinematicCameraEditorPlugin.h
 - A	Code/Sandbox/Plugins/CinematicCameraEditor/StdAfx.cpp
 - A	Code/Sandbox/Plugins/CinematicCameraEditor/StdAfx.h
+- A	Code/Sandbox/Plugins/CrythonNative/BindAsset.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindEditor.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindEditorEnv.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindEntity.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindEvents.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindLevel.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindMaterial.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindMath.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindSystem.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/BindWorld.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/Bindings.h
+- A	Code/Sandbox/Plugins/CrythonNative/Bootstrap.inl
+- A	Code/Sandbox/Plugins/CrythonNative/CMakeLists.txt
+- A	Code/Sandbox/Plugins/CrythonNative/EditorHelpers.h
+- A	Code/Sandbox/Plugins/CrythonNative/Module.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/Plugin.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/Plugin.h
+- A	Code/Sandbox/Plugins/CrythonNative/PyCommon.h
+- A	Code/Sandbox/Plugins/CrythonNative/Runtime.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/Runtime.h
+- A	Code/Sandbox/Plugins/CrythonNative/StdAfx.cpp
+- A	Code/Sandbox/Plugins/CrythonNative/StdAfx.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/LICENSE
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/VERSION.txt
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/attr.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/buffer_info.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/cast.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/chrono.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/common.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/complex.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/class.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/common.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/cpp_conduit.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/descr.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/exception_translation.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/init.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/internals.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/type_caster_base.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/typeid.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/detail/value_and_holder.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/eigen.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/eigen/common.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/eigen/matrix.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/eigen/tensor.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/embed.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/eval.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/functional.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/gil.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/gil_safe_call_once.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/iostream.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/numpy.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/operators.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/options.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/pybind11.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/pytypes.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/stl.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/stl/filesystem.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/stl_bind.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/type_caster_pyobject_ptr.h
+- A	Code/Sandbox/Plugins/CrythonNative/ThirdParty/pybind11/include/pybind11/typing.h
 - M	Code/Tools/CryCommonTools/FileUtil.cpp
 - M	Engine/Shaders/CMakeLists.txt
 - M	Engine/Shaders/HWScripts/CryFX/Clouds.cfx
@@ -568,6 +643,7 @@ Synced   : 2026-12-20 13:23
 - M	Engine/Shaders/HWScripts/CryFX/Illum.cfx
 - A	Engine/Shaders/HWScripts/CryFX/LPV.cfi
 - M	Engine/Shaders/HWScripts/CryFX/LightVolumes.cfi
+- A	Engine/Shaders/HWScripts/CryFX/MeldDecal.cfx
 - M	Engine/Shaders/HWScripts/CryFX/MobileComposition.cfx
 - M	Engine/Shaders/HWScripts/CryFX/MultiLayeredMaterials.cfx
 - M	Engine/Shaders/HWScripts/CryFX/Particles.cfi
@@ -585,6 +661,7 @@ Synced   : 2026-12-20 13:23
 - M	Engine/Shaders/HWScripts/CryFX/WaterReflectionsPass.cfi
 - M	Engine/Shaders/HWScripts/CryFX/WaterVolume.cfx
 - M	Engine/Shaders/HWScripts/CryFX/shadeLib.cfi
+- A	Engine/Shaders/MeldDecal.ext
 - M	Engine/Shaders/RunTime.ext
 - M	Engine/Shaders/hwscripts.waf_files
 - M	Tools/CMake/BuildEngine.cmake

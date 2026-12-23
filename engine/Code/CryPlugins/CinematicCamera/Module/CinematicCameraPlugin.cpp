@@ -280,6 +280,15 @@ void CCinematicCameraPlugin::OnSystemEvent(ESystemEvent event, UINT_PTR wparam, 
 		m_editorLook.ClearSavedBaselines();
 		break;
 
+	// The engine is quitting. A fast quit (the "quit" command) shuts the renderer down first and
+	// unloads the level afterwards, so the level events above still arrive, with the post-effect
+	// manager already freed. Flag it before they do.
+	case ESYSTEM_EVENT_FAST_SHUTDOWN:
+	case ESYSTEM_EVENT_FULL_SHUTDOWN:
+		CCinematicCameraComponent::OnEngineShutdown();
+		m_editorLook.ClearSavedBaselines();
+		break;
+
 	// Ctrl+G either way. CGameEngine::SwitchToInGame/SwitchToInEditor call
 	// I3DEngine::ResetPostEffects() on both edges, so every baseline the editor look captured is
 	// stale: drop them WITHOUT writing, exactly as the components do on ENTITY_EVENT_RESET(1).

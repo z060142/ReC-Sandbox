@@ -128,6 +128,27 @@ before. No shader changes. The same work is published standalone, against stock 
 and with the full usage guide, at
 [CE-5.7.1-Terrain-system-upgrade](https://github.com/z060142/CE-5.7.1-Terrain-system-upgrade).
 
+### Meld Decal
+
+The Meld Decal entity component of [Meld-Decal](https://github.com/z060142/Meld-Decal), built into
+`CryDefaultEntities` (component and render node under `DefaultComponents/Effects`, shader
+`MeldDecal.cfx` / `MeldDecal.ext`). Usage is documented in that repository.
+
+### Python for Sandbox (CrythonNative)
+
+The `CrythonNative` editor plugin of [Crython-plugin](https://github.com/z060142/Crython-plugin):
+the engine and editor API (entities, levels, assets, materials, events, math) for the Python that
+ships in Sandbox, bound with a vendored pybind11. Source under
+`engine/Code/Sandbox/Plugins/CrythonNative`, registered in `Tools/CMake/BuildSandbox.cmake`.
+
+### Asset Browser thumbnails
+
+The thumbnail fix of
+[CE-assets-thumbnail-update](https://github.com/z060142/CE-assets-thumbnail-update): thumbnails of
+meshes, skinned meshes, skeletons and materials no longer show the previous asset, wait for their
+textures, and are rendered with environment lighting, bounding-box framing and a grey studio
+background.
+
 ## Status
 
 - Verified on a physically lit interior and on the sample airfield in daylight.
@@ -165,11 +186,13 @@ of this repository.
 2. Configure with the engine's bundled CMake (`Tools/CMake/Win32/bin/cmake.exe`, Visual Studio
    17 2022, x64) and build, in the Profile configuration: `CryRenderD3D11`, `Cry3DEngine`,
    `CryEntitySystem`, `CryDefaultEntities`, `CinematicCamera`, `CryPhoneTracker`,
-   `CinematicCameraEditor` (the Sandbox side), and `Sandbox` itself (the Terrain Plate's colour
-   overlay and the terrain editor commands live in the editor executable).
-3. Copy the built DLLs into the engine's `bin/win_x64/` (`CinematicCameraEditor.dll` goes into
-   `bin/win_x64/EditorPlugins/`), the changed `.cfx` / `.cfi` shaders into
-   `engine/shaders/HWScripts/CryFX/` (the engine compiles loose shader files at startup),
+   `CinematicCameraEditor` (the Sandbox side), `CrythonNative`, and `Sandbox` itself (the Terrain
+   Plate's colour overlay, the terrain editor commands and the thumbnail fix live in the editor
+   executable).
+3. Copy the built DLLs into the engine's `bin/win_x64/` (`CinematicCameraEditor.dll` and
+   `CrythonNative.dll` go into `bin/win_x64/EditorPlugins/`), the changed `.cfx` / `.cfi` shaders
+   into `engine/shaders/HWScripts/CryFX/` (the engine compiles loose shader files at startup),
+   `Engine/Shaders/MeldDecal.ext` into `engine/shaders/`,
    `Engine/Shaders/RunTime.ext` into `engine/shaders/` as a loose file (it lists the runtime flag the
    film grain needs; without it the grain never compiles in), and the `Assets/cinecam/` tree next to
    your project's assets.

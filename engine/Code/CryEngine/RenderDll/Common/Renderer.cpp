@@ -4557,7 +4557,9 @@ void CRenderer::EF_SetPostEffectParam(const char* pParam, float fValue, bool bFo
 		return;
 	}
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
+	// The manager is gone once the renderer has shut down, while callers may still arrive
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = pPostEffectMgr ? pPostEffectMgr->GetByName(pParam) : nullptr;
 	if (!pEffectParam)
 	{
 		return;
@@ -4570,7 +4572,9 @@ void CRenderer::EF_SetPostEffectParamVec4(const char* pParam, const Vec4& pValue
 {
 	CRY_ASSERT((pParam), "mfSetParameter: null parameter");
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
+	// The manager is gone once the renderer has shut down, while callers may still arrive
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = pPostEffectMgr ? pPostEffectMgr->GetByName(pParam) : nullptr;
 	if (!pEffectParam)
 	{
 		return;
@@ -4584,7 +4588,9 @@ void CRenderer::EF_SetPostEffectParamString(const char* pParam, const char* pszA
 {
 	CRY_ASSERT((pParam && pszArg), "mfSetParameter: null parameter");
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
+	// The manager is gone once the renderer has shut down, while callers may still arrive
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = pPostEffectMgr ? pPostEffectMgr->GetByName(pParam) : nullptr;
 	if (!pEffectParam)
 	{
 		return;
@@ -4598,7 +4604,9 @@ void CRenderer::EF_GetPostEffectParam(const char* pParam, float& fValue)
 {
 	CRY_ASSERT((pParam), "mfGetParameter: null parameter");
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
+	// The manager is gone once the renderer has shut down, while callers may still arrive
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = pPostEffectMgr ? pPostEffectMgr->GetByName(pParam) : nullptr;
 	if (!pEffectParam)
 	{
 		return;
@@ -4612,7 +4620,9 @@ void CRenderer::EF_GetPostEffectParamVec4(const char* pParam, Vec4& pValue)
 {
 	CRY_ASSERT((pParam), "mfGetParameter: null parameter");
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
+	// The manager is gone once the renderer has shut down, while callers may still arrive
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = pPostEffectMgr ? pPostEffectMgr->GetByName(pParam) : nullptr;
 	if (!pEffectParam)
 	{
 		return;
@@ -4626,8 +4636,9 @@ void CRenderer::EF_GetPostEffectParamString(const char* pParam, const char*& psz
 {
 	CRY_ASSERT((pParam && pszArg), "mfGetParameter: null parameter");
 
-	CEffectParam* pEffectParam = PostEffectMgr()->GetByName(pParam);
-	if(!pParam || !pszArg)
+	CPostEffectsMgr* const pPostEffectMgr = PostEffectMgr();
+	CEffectParam* pEffectParam = (pPostEffectMgr && pParam) ? pPostEffectMgr->GetByName(pParam) : nullptr;
+	if(!pEffectParam || !pszArg)
 	{
 		return;
 	}
@@ -4645,7 +4656,7 @@ int32 CRenderer::EF_GetPostEffectID(const char* pPostEffectName)
 		return EPostEffectID::Invalid;
 	}
 
-	return PostEffectMgr()->GetEffectID(pPostEffectName);
+	return PostEffectMgr() ? PostEffectMgr()->GetEffectID(pPostEffectName) : EPostEffectID::Invalid;
 }
 
 //////////////////////////////////////////////////////////////////////////

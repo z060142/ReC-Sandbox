@@ -27,6 +27,7 @@
 CCinematicCameraComponent* CCinematicCameraComponent::s_pActive = nullptr;
 CCinematicCameraComponent* CCinematicCameraComponent::s_pEditorPreviewOwner = nullptr;
 std::vector<CCinematicCameraComponent*> CCinematicCameraComponent::s_all;
+bool CCinematicCameraComponent::s_bEngineShuttingDown = false;
 
 // ---------------------------------------------------------------------------
 // Schematyc registration
@@ -427,7 +428,8 @@ void CCinematicCameraComponent::ClearSavedBaselines()
 bool CCinematicCameraComponent::IsLevelReady()
 {
 	ISystem* const pSystem = gEnv ? gEnv->pSystem : nullptr;
-	return pSystem != nullptr && pSystem->GetSystemGlobalState() == ESYSTEM_GLOBAL_STATE_RUNNING;
+	return !s_bEngineShuttingDown
+	       && pSystem != nullptr && pSystem->GetSystemGlobalState() == ESYSTEM_GLOBAL_STATE_RUNNING;
 }
 
 bool CCinematicCameraComponent::CanDriveRenderState() const
@@ -1938,7 +1940,9 @@ SCurveLutSlot s_lutCurve;
 // $ccamCurve), so a texture still carrying it at that id is ours and nothing else can be.
 void ReleaseOwnTexture(int& texId, string& cacheName)
 {
-	if (texId > 0 && gEnv && gEnv->pRenderer)
+	// Not while the engine is quitting: the renderer frees every texture itself, and its render
+	// thread may already be gone by the time a late level unload gets here.
+	if (texId > 0 && gEnv && gEnv->pRenderer && !CCinematicCameraComponent::IsEngineShuttingDown())
 	{
 		ITexture* const pTex = gEnv->pRenderer->EF_GetTextureByID(texId);
 		const char* const szName = pTex ? pTex->GetName() : nullptr;
@@ -2606,7 +2610,9 @@ void CCinematicCameraComponent::RestoreDisplayLuts()
 // time of day is reloaded by the level anyway.
 void CCinematicCameraComponent::OnLevelTeardown()
 {
-	if (gEnv && gEnv->p3DEngine)
+	// A quit unloads the level AFTER IRenderer::ShutDownFast() has deleted the post-effect manager,
+	// so the bus is not there to be written. The slots below are still forgotten.
+	if (gEnv && gEnv->p3DEngine && !s_bEngineShuttingDown)
 	{
 		gEnv->p3DEngine->SetPostEffectParam("Global_User_SceneReferred", 0.0f);
 		gEnv->p3DEngine->SetPostEffectParam("Global_User_LutODT", 0.0f);
@@ -2625,6 +2631,11 @@ void CCinematicCameraComponent::OnLevelTeardown()
 	// would restore values from the previous level.
 	for (CCinematicCameraComponent* p : s_all)
 		p->ClearSavedBaselines();
+}
+
+void CCinematicCameraComponent::OnEngineShutdown()
+{
+	s_bEngineShuttingDown = true;
 }
 
 // The level is up (ESYSTEM_EVENT_LEVEL_LOAD_END / LEVEL_GAMEPLAY_START). Nothing is applied here:

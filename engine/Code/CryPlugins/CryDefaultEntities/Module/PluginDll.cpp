@@ -23,6 +23,7 @@
 #include "DefaultComponents/Constraints/BreakableJoint.h"
 #include "DefaultComponents/Debug/DebugDrawComponent.h"
 #include "DefaultComponents/Effects/DecalComponent.h"
+#include "DefaultComponents/Effects/MeldDecalComponent.h"
 #include "DefaultComponents/Effects/FogComponent.h"
 #include "DefaultComponents/Effects/WaterRippleComponent.h"
 #include "DefaultComponents/Effects/RainComponent.h"
@@ -176,6 +177,10 @@ void CPlugin_CryDefaultEntities::RegisterComponents(Schematyc::IEnvRegistrar& re
 		{
 			Schematyc::CEnvRegistrationScope componentScope = scope.Register(SCHEMATYC_MAKE_ENV_COMPONENT(Cry::DefaultComponents::CDecalComponent));
 			Cry::DefaultComponents::CDecalComponent::Register(componentScope);
+		}
+		{
+			Schematyc::CEnvRegistrationScope componentScope = scope.Register(SCHEMATYC_MAKE_ENV_COMPONENT(Cry::DefaultComponents::CMeldDecalComponent));
+			Cry::DefaultComponents::CMeldDecalComponent::Register(componentScope);
 		}
 		{
 			Schematyc::CEnvRegistrationScope componentScope = scope.Register(SCHEMATYC_MAKE_ENV_COMPONENT(Cry::DefaultComponents::CFogComponent));
