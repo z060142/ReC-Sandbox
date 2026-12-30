@@ -105,7 +105,7 @@ shadow maps (`e_LPVRsm` 6, `e_WideDepth` 7). The measurement tools of that repos
 
 ### Better Motion Blur and depth of field gather v2
 
-A second motion blur filter ([Better Motion Blur](https://github.com/z060142/Better-Motion-Blur),
+A second motion blur filter ([Better Motion Blur](https://github.com/z060142/CE-5.7.1-Better-Motion-Blur),
 `r_MotionBlurMethod 1`) and a second depth of field gather (`r_DepthOfFieldGatherMethod 1`), both
 beside the stock ones and switched on by the Cinematic Camera when it drives the effect. The
 motion blur works in pixels on 32 pixel tiles with two directions, keeps foreground and
