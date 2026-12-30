@@ -302,8 +302,11 @@ sensor/film model; Program Monitor.
 6. Capture is 8-bit from the back buffer; `WriteTIF` is the only float writer.
 7. Volumetric fog and SVOGI are off by default but carry scale-dependent machinery; per D13 they
    are exercised on, not avoided.
-8. Editor viewport forces SMAA_1X (no temporal pass) — temporal behaviour must be judged in game
-   mode.
+8. The editor takes its AA mode from `r_AntialiasingModeEditor`, not from `r_AntialiasingMode`
+   (`PostAA.cpp`, `aaMode = 1 << r_AntialiasingModeEditor`): 0 none, 1 SMAA 1X (the default, no
+   temporal pass), 2 SMAA 1TX, 3 SMAA 2TX, 4 TSAA. Only the default is spatial; in everyday use
+   the editor runs SMAA 2TX or TSAA, with projection jitter and a history. The history format and
+   the mip bias follow `r_AntialiasingMode` alone, so TSAA in the editor needs both cvars at 4.
 9. Probes are BC6UH (unsigned) with no compensating multiplier; the tint hook double-applies.
 
 ---

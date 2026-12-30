@@ -50,7 +50,7 @@ struct SSceneReferredExportMetadata
 	SSceneReferredExportMetadata()
 		: focalLength(0.0f), tStop(0.0f), iso(0.0f), shutterAngle(0.0f), shutterTime(0.0f)
 		, nd(0.0f), whiteBalanceK(0.0f), whiteBalanceTint(0.0f), ev100(0.0f), exposureScale(1.0f)
-		, frameIndex(0), renderFrameId(0), engineTime(0.0f), fps(0.0f)
+		, frameIndex(0), renderFrameId(0), engineTime(0.0f), fps(0.0f), subFrames(1)
 	{}
 
 	string cameraName;
@@ -98,6 +98,12 @@ struct SSceneReferredExportMetadata
 	int    renderFrameId;
 	float  engineTime;
 	float  fps;
+
+	//! How many renders were averaged into the file. 1 = an ordinary single render.
+	int    subFrames;
+
+	//! The renders were taken through different points of the aperture.
+	bool   pupilSampling = false;
 };
 
 //! The capture. One at a time, global, and owned by whichever graphics pipeline's tone map runs
@@ -145,6 +151,115 @@ public:
 	//! Shut everything down - called when the pipeline that owns the capture goes away.
 	void Shutdown();
 
+	// ---- sub-frame accumulation (MotionBlurDofSpec.md P4) ----
+	//
+	// With r_SceneReferredExportSubFrames N > 1 one output frame of a sequence is N renders,
+	// spread over the time the shutter is open and averaged ahead of the half resolution
+	// downsample, so that bloom, the glare family, the tone map and the tap above all run once, on
+	// the average. The main thread owns the time. One output frame is a cycle of renders: one
+	// after a LONG step that skips the closed part of the shutter, then a few run-in renders and
+	// the N that are summed, all a step of shutter / N apart. Only the last N are summed, because
+	// not everything on screen moves with the step of the frame it is drawn in - a physics body
+	// is drawn one frame behind - and the long step has to be out of every object's history
+	// before the sum starts. The render thread is told which render it is on and does the sum.
+
+	//! True while a sequence with more than one render per output frame is armed.
+	bool IsSubFrameCapture() const { return m_state == eState_Sequence && m_subFrames > 1; }
+
+	//! MAIN THREAD, from CRenderer::SyncMainWithRender(), where the render thread is parked. Checks
+	//! the step the frame just submitted was simulated with against the plan, sets t_FixedStep for
+	//! the next frame, and publishes the step the render thread is about to render.
+	void SyncSubFrames();
+
+	//! What the owner pipeline does with the frame it is rendering.
+	struct SSubFrameStep
+	{
+		CTexture* pAccum = nullptr;  //!< the fp32 sum
+		float     fWeight = 0.0f;    //!< this render's share: its time step over shutter, about 1 / N
+		float     fResolve = 1.0f;   //!< 1 / (the weights of all N), for the copy back
+		//! A pupil capture: the sum carries its own weight in alpha and is divided by it. xy = this
+		//! render's point of the pupil, z = cat-eye offset at the frame corner, w = barrel radius.
+		bool      bPupil = false;
+		Vec4      vPupil = Vec4(0.0f, 0.0f, 0.0f, 1e6f);
+		bool      bFirst = false;    //!< step 0: overwrite the sum instead of adding to it
+		bool      bResolve = false;  //!< step N-1: the average goes back into $HDRTarget
+	};
+
+	//! Render thread, once per frame, after motion blur. False when this frame adds nothing.
+	bool BeginSubFrame(CGraphicsPipeline& pipeline, int width, int height, SSubFrameStep& out);
+
+	//! Render thread. The sub-pixel offset of the render in progress, in pixels, -0.5..0.5. The
+	//! same N offsets every output frame, so the anti-aliasing converges inside a frame and does
+	//! not flicker between frames.
+	bool GetSubFrameJitter(const CGraphicsPipeline& pipeline, Vec2& vSample) const;
+
+	//! Render thread. The step in progress, 0..N-1, for anything that wants a phase which advances
+	//! inside an output frame and repeats in the next (the lens model's tap rotation). -1 when no
+	//! sub-frame is being rendered.
+	int  GetSubFramePhase() const { return IsSubFrameCapture() ? m_rtSubStep : -1; }
+
+	//! Render thread. Motion blur's exposure over time step ratio for the render in progress: each
+	//! render only has to cover the gap to its neighbour, shutter / N, which is the step every
+	//! summed render and the ones just before it were simulated with - so the ratio is 1, and it
+	//! is given here because the timer cannot be trusted with it: read from the render thread it
+	//! is already one frame on.
+	bool GetSubFrameMotionScale(float& fScale) const
+	{
+		if (!IsSubFrameCapture() || m_fRtSubMotionScale <= 0.0f)
+			return false;
+		fScale = m_fRtSubMotionScale;
+		return true;
+	}
+
+	// ---- pupil sampling (MotionBlurDofSpec.md 7.4) ----
+	//
+	// With r_SceneReferredExportPupil the N renders of an output frame also differ in where on
+	// the aperture they are taken from. The camera is moved inside the lens opening and given an
+	// off-centre frustum that keeps the focus plane where it was - the pair the stereo renderer
+	// uses for an eye, so everything that draws already understands it. The depth of field stage
+	// says what the lens is (render thread), the sync turns that into the next render's point
+	// (main thread, render thread parked), and the render view applies it to the camera it is
+	// handed for that render - and to the previous frame's camera too, so that the motion vectors
+	// compare two moments through the SAME point of the lens and carry no parallax.
+
+	//! What the depth of field stage knows about the lens.
+	struct SLensPupil
+	{
+		//! Radius of the blur of a point at infinity, in units of half the picture width.
+		float fInfinityRadius = 0.0f;
+		float fFocusDistance = 0.0f;  //!< metres
+		float fSqueeze = 1.0f;        //!< anamorphic: the blur is this much narrower than tall
+		float fCatEyeOffset = 0.0f;   //!< barrel centre offset at the frame corner, pupil radii
+		float fBarrel = 1e6f;         //!< barrel radius, pupil radii
+	};
+
+	//! True while a capture that samples the pupil is armed.
+	bool IsPupilCapture() const { return IsSubFrameCapture() && m_bPupil; }
+
+	//! Render thread, depth of field stage. How many points of the pupil the capture wants from
+	//! this pipeline every frame; 0 when it wants none.
+	int  GetPupilPointCount(const CGraphicsPipeline& pipeline) const;
+
+	//! Render thread, depth of field stage, every frame the lens model runs: the lens and N points
+	//! spread evenly over its opening, in pupil radii, x to the right and y DOWN the picture (the
+	//! space of the gather taps), before the anamorphic squeeze.
+	void PublishLensPupil(const SLensPupil& lens, const Vec2* pPoints, int nPoints);
+
+	//! Render thread. What the render in progress was taken through.
+	struct SPupilRender
+	{
+		float fResidual = 1.0f;  //!< scale of the depth of field this render still needs
+	};
+	bool GetPupilRender(const CGraphicsPipeline& pipeline, SPupilRender& out) const;
+
+	//! Render thread. True once per capture, for the one line that says which lens flaws a pupil
+	//! capture leaves out.
+	bool ClaimPupilFlawNotice();
+
+	//! MAIN THREAD, from CRenderView when it is handed the camera of a frame (and the previous
+	//! frame's): move it to the point of the pupil the frame being filled is taken through.
+	void ApplyPupilSample(const CGraphicsPipeline* pPipeline, CCamera& cam) const;
+
 private:
 	CSceneReferredExport();
 
@@ -191,6 +306,17 @@ private:
 	bool ConsumeSlot(SRingSlot& slot);
 	void GatherMetadata(SSceneReferredExportMetadata& out) const;
 	void SetFixedStep(bool bEnable);
+	//! The checks both BeginFrame and BeginSubFrame make before a pipeline may touch the capture:
+	//! it can run the scene-referred path, it is (or becomes) the owner, and the resolution has not
+	//! changed under the capture.
+	bool ClaimFrame(CGraphicsPipeline& pipeline, int width, int height);
+	//! Main thread. Reads the shutter and the frame time and fixes the two step lengths.
+	bool LatchSubFrames();
+	//! Main thread. Moves the ideal schedule on by the step of a cycle position and sets
+	//! t_FixedStep to that step, rounded to the physics time grid.
+	void PlanSubFrameStep(int nPos);
+	float SubFrameStepLength(int nPos) const;
+	void ResetSubFrames();
 	//! Arm the one-per-capture sidecars - the .cdl and the two curve files. Called from both
 	//! arming paths.
 	void ArmCdlSidecar();
@@ -240,13 +366,108 @@ private:
 
 	SRingSlot             m_ring[kRingSize];
 
-	//! t_FixedStep and the lens-model jitter phase, saved on arm and put back on disarm. Nothing
-	//! else locks frame time outside the editor's CryMovie path, so a sequence captured in game
-	//! mode has no cadence at all unless the capture sets it itself.
+	//! t_FixedStep, the lens-model jitter phase and the TAA projection jitter pattern, saved on
+	//! arm and put back on disarm. Nothing else locks frame time outside the editor's CryMovie
+	//! path, so a sequence captured in game mode has no cadence at all unless the capture sets
+	//! it itself.
 	bool                  m_bTimeStepOverridden;
 	float                 m_fSavedFixedStep;
-	int                   m_nSavedJitter;
+	float                 m_fSavedJitter;
+	int                   m_nSavedTAAPattern;
 
+	// ---- sub-frames ----
+
+	//! N, latched on arm. 1 on every path that existed before sub-frames did.
+	int                   m_subFrames = 1;
+
+	//! Main thread. The step lengths in seconds, fixed by LatchSubFrames() on the first sync after
+	//! arming (the shutter comes off the post effect bus, which the arming console command must
+	//! not read while the render thread runs).
+	bool                  m_bSubLatched = false;
+	float                 m_fSubStep = 0.0f;      //!< shutter / N
+	float                 m_fSubLongStep = 0.0f;  //!< frame - (N + run-in) * shutter / N
+	float                 m_fSubWarmStep = 0.0f;
+	//! Renders between the long step's own and the first summed one. 2 when the closed part of
+	//! the shutter has room for them, fewer when it has not.
+	int                   m_subRunIn = 0;
+	//! Renders per output frame: 1 + run-in + N. Just N when the shutter is open for the whole
+	//! frame - then there is no long step and every render is summed.
+	int                   m_subCycle = 0;
+	bool                  m_bSubOpenShutter = false;
+	//! The position in the cycle planned for the frame t_FixedStep is currently set for. Negative
+	//! while warming up: a few frames before the first cycle, so that it does not start on a frame
+	//! that was simulated with whatever step was there before the capture. Their length is chosen
+	//! so that the first exposure starts exactly one frame after the schedule was fixed, for every
+	//! N - which is what lets a 16 render take be laid over a 128 render one.
+	int                   m_subSchedNext = 0;
+	int                   m_subOffPlan = 0;
+	int                   m_subWarmup = 0;        //!< frames of warm-up, at most kSubFrameWarmup
+	//! The physics world rounds every step to a multiple of p_time_granularity (0.1 ms), so a
+	//! step of 0.156 ms is simulated as 0.2 and a body falls 28% too fast for as long as the
+	//! shutter is open. Every step handed to the timer is therefore a whole number of granules:
+	//! the ideal schedule runs in m_subIdealTime and each step is the distance to the nearest
+	//! granule, so the error never accumulates and a take is exactly frames / fps long.
+	float                 m_fSubGranule = 0.0f;
+	double                m_subIdealTime = 0.0;
+	int64                 m_subGranules = 0;
+	//! Where the long step of the cycle in progress ended, in granules: the origin its short
+	//! steps are rounded from, so that their lengths are the same in every output frame.
+	int64                 m_subCycleBase = 0;
+	float                 m_fSubPlannedStep = 0.0f;  //!< what t_FixedStep is set to right now
+	bool                  m_bSmoothingOverridden = false;
+	int                   m_nSavedSmoothing = 1;
+	//! sys_physics_enable_MT, held at 0: physics is stepped by the main thread, inside the frame
+	//! and with exactly the frame's step. The physics thread cannot be used here. It finishes a
+	//! step whenever it gets to it, which at a few thousand renders a second is several frames
+	//! late and never the same number twice; and when a step takes longer to compute than the
+	//! time it stands for - any step of a fraction of a millisecond in a level with real physics
+	//! in it - it decides it is overloaded and takes a step of 20 ms instead, which throws every
+	//! body a whole frame forward in the middle of an exposure.
+	bool                  m_bPhysSyncOverridden = false;
+	int                   m_nSavedPhysSync = 0;
+
+	//! Written by the main thread inside the sync, read by the render thread until the next one.
+	int                   m_rtSubStep = -1;
+	float                 m_fRtSubWeight = 0.0f;
+	float                 m_fRtSubMotionScale = 0.0f;
+
+	//! Render thread. How many steps of the current output frame are in the sum, so that an
+	//! average is only ever written back when all N of them are; and whether the frame in progress
+	//! is the one that carries the average (the only one the tap writes).
+	int                   m_subAccumulated = 0;
+	float                 m_fSubWeightSum = 0.0f;
+	bool                  m_bSubResolveFrame = false;
+	_smart_ptr<CTexture>  m_pTexSubFrames;
+
+	// ---- pupil sampling ----
+
+	//! One render's point of the pupil, with the lens as it was when the point was chosen.
+	struct SPupilSample
+	{
+		bool       bActive = false;
+		Vec2       vPoint = Vec2(0.0f, 0.0f);  //!< pupil radii, gather tap space, already pulled in by the residual
+		//! The same point before it was pulled in: the place on the whole opening the render stands
+		//! for, which is what the barrel clip has to be asked about - or the rim of the opening,
+		//! the part a barrel hides first, would never be reached by any point.
+		Vec2       vPointOnPupil = Vec2(0.0f, 0.0f);
+		float      fResidual = 1.0f;
+		SLensPupil lens;
+	};
+	SPupilSample PlanPupilSample(int nSummed);
+
+	bool                  m_bPupil = false;        //!< latched on arm
+	std::vector<uint16>   m_pupilOrder;            //!< which point render i takes: a fixed shuffle
+	bool                  m_bPupilStateLogged = false;
+	bool                  m_bPupilFlawNotice = false;
+	//! Written by the render thread while it renders, read by the main thread inside the sync.
+	SLensPupil            m_rtLens;
+	std::vector<Vec2>     m_rtLensPoints;
+	bool                  m_bRtLensFresh = false;
+	//! Main thread: what the frame being filled is taken through.
+	SPupilSample          m_mainPupil;
+	//! Written inside the sync, read by the render thread: what the frame it renders was taken
+	//! through.
+	SPupilSample          m_rtPupil;
 };
 
 //! The job payload. Owns its pixels; the job frees it.

@@ -69,12 +69,29 @@ back afterwards. A sequence in which every frame carries a different sub-pixel d
 a picture behind it, and it is indistinguishable from TAA ghosting when someone later tries to work
 out what went wrong.
 
+### Sub-frames: motion blur and anti-aliasing in the file
+
+A file written as above is one render: its motion blur is the real-time filter's and it has no
+anti-aliasing, because the tap sits ahead of PostAA. `r_SceneReferredExportSubFrames N` makes each
+file the average of N renders spread over the camera's shutter, each with its own sub-pixel
+offset. Set it before `rec_CaptureEXR`; 16 is a reasonable start, and anything that moves more
+than a pixel or two between two renders wants more. The capture then takes N + 3 renders per file
+and drives `t_FixedStep` itself, frame by frame; `t_Smoothing` and `sys_physics_enable_MT` are held at 0 and
+all three are restored on stop. With `r_SceneReferredExportPupil 1` every one of those renders is
+also taken through its own point of the lens opening, and the file's depth of field becomes an
+integral over the aperture instead of the real-time gather - see
+[`r_SceneReferredExportPupil`](ConsoleReference.md#r_scenereferredexportpupil). The details and the limits are under
+[`r_SceneReferredExportSubFrames`](ConsoleReference.md#r_scenereferredexportsubframes).
+
 ### When it stops on its own
 
-If the readback or the writer falls behind, the capture **stops and logs why**. It never drops a
-frame: a hole in a sequence is invisible until someone tries to conform it, which is exactly when
-it costs the most. At 1080p a frame is 15.8 MiB of raw half data and at 4K it is 63.3 MiB, so at 30 fps
-this is a disk-throughput question, not a GPU one.
+A sequence **waits** for a writer that falls behind: its scene time moves by the fixed step and
+not by the clock, so a slow disk makes the take slower and nothing else. At 1080p a frame is
+15.8 MiB of raw half data and at 4K it is 63.3 MiB.
+
+If the GPU readback falls behind, the capture **stops and logs why**. It never drops a frame: a
+hole in a sequence is invisible until someone tries to conform it, which is exactly when it
+costs the most.
 
 ---
 
@@ -439,6 +456,10 @@ loses its cadence — the frames are all there, but they are not evenly spaced i
 This is **not** guarded against today. Do not play an unrelated sequence with a TimeWarp or
 FixedTimeStep track while a capture is armed; if a captured shot's timing looks wrong and nothing
 else explains it, that is the interaction to suspect.
+
+A capture with `r_SceneReferredExportSubFrames` above 1 **is** guarded: it checks every frame's
+time step against its own schedule and stops with a message naming the two numbers as soon as
+they differ.
 
 ### 7.3 The batch-render dialog: use a Console key, **not** the item's cvar list
 

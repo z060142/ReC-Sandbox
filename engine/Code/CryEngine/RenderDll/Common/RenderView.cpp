@@ -6,6 +6,7 @@
 #include "GraphicsPipeline/ShadowMap.h"
 #include "GraphicsPipeline/ClipVolumes.h"
 #include "GraphicsPipeline/SceneGBuffer.h"
+#include "GraphicsPipeline/SceneReferredExport.h"
 #include "CompiledRenderObject.h"
 #include "D3D_SVO.h"
 
@@ -224,6 +225,10 @@ void CRenderView::SetCameras(const CCamera* pCameras, int cameraCount)
 
 		const CCamera& cam = pCameras[i];
 		m_camera[cam.GetEye()] = cam;
+
+		// An EXR capture that samples the pupil takes this frame through its own point of the lens
+		if (cameraCount == 1 && m_viewType == eViewType_Default)
+			CSceneReferredExport::Get().ApplyPupilSample(m_pGraphicsPipeline.get(), m_camera[cam.GetEye()]);
 	}
 }
 
@@ -237,6 +242,11 @@ void CRenderView::SetPreviousFrameCameras(const CCamera* pCameras, int cameraCou
 		CRY_ASSERT(pCameras[i].GetEye() == CCamera::eEye_Left || pCameras[i].GetEye() == CCamera::eEye_Right);
 		const CCamera& cam = pCameras[i];
 		m_previousCamera[cam.GetEye()] = cam;
+
+		// The same point of the lens as the current frame's camera, not the one the previous
+		// frame was drawn through: what the motion vectors measure is then time alone.
+		if (cameraCount == 1 && m_viewType == eViewType_Default)
+			CSceneReferredExport::Get().ApplyPupilSample(m_pGraphicsPipeline.get(), m_previousCamera[cam.GetEye()]);
 	}
 }
 
@@ -3008,7 +3018,9 @@ Matrix44 SRenderViewInfo::GetReprojection() const
 	const Matrix44A& matProj = unjitteredProjMatrix; // Use Projection matrix without the pixel shift
 	const Matrix44A& matView = viewMatrix;
 
+	// An EXR capture that samples the pupil has an off-centre frustum too, on purpose
 	CRY_ASSERT(gcpRendD3D->GetS3DRend().GetStereoMode() == EStereoMode::STEREO_MODE_DUAL_RENDERING
+	           || CSceneReferredExport::Get().IsPupilCapture()
 	           || (matProj.m20 == 0 && matProj.m21 == 0)); // Ensure jittering is removed from projection matrix
 
 	Matrix44_tpl<f64> matViewInv, matProjInv;

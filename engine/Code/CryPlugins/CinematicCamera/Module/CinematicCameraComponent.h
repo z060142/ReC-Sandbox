@@ -1464,6 +1464,10 @@ private:
 	// Lens model (DofLensModelSpec.md): the switch plus the three quantities the stock focus
 	// range path never carried.
 	float m_savedDofLensModel = 0.f;
+	// r_DepthOfFieldGatherMethod, switched to 1 with the lens model. Not part of the baselines
+	// ClearSavedBaselines() drops: a second save would take the 1 set here for the user's value.
+	int   m_savedDofGatherMethod = 0;
+	bool  m_bDofGatherMethodSet = false;
 	float m_savedDofLensFocal = 50.f;
 	float m_savedDofSensorWidth = 36.f;
 	float m_savedDofSphericalAberration = 0.f;
@@ -1580,10 +1584,15 @@ private:
 	bool   m_bBokehShapeTexPushed = false;
 	bool   m_bSpriteBokehSaved = false;
 
-	// Motion blur saved cvars (r_MotionBlurShutterSpeed / r_MotionBlur)
-	float m_savedMBShutter    = 250.f;
-	int   m_savedMBMode       = 0;
-	bool  m_bMBParamsSaved    = false;
+	// Motion blur saved cvars (r_MotionBlurShutterSpeed / r_MotionBlur /
+	// r_MotionBlurCameraMotionScale / r_MotionBlurMaxViewDist / r_MotionBlurMethod)
+	float m_savedMBShutter     = 250.f;
+	int   m_savedMBMode        = 0;
+	int   m_savedMBMethod      = 0;
+	bool  m_bMBMethodSet       = false;  // kept through ClearSavedBaselines(), like the gather method
+	float m_savedMBCamScale    = 0.2f;
+	float m_savedMBMaxViewDist = 16.f;
+	bool  m_bMBParamsSaved     = false;
 
 	// Diffraction streak saved params (HDR_Streaks_*). Unknown to an unmodified renderer,
 	// where the reads return 0 and the writes are silently dropped.

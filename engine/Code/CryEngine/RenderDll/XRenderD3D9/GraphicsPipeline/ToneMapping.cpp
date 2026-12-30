@@ -737,6 +737,85 @@ void CToneMappingStage::Execute()
 	m_pColorChartTex = pColorChartTex; // Keep a ref count on color chart to make sure it is destroyed after m_passToneMapping
 }
 
+void CToneMappingStage::ExecuteSubFrameAccumulation()
+{
+	CSceneReferredExport& exporter = CSceneReferredExport::Get();
+	if (!exporter.IsSubFrameCapture() || !CRendererResources::IsSceneReferredStage(6))
+	{
+		if (m_bSubFramePassesBound)
+		{
+			// The capture is over. Let go of the accumulation target, or it stays allocated for as
+			// long as this stage lives.
+			CFullscreenPass* const passes[] = { &m_passSubFrameFirst, &m_passSubFrameAdd, &m_passSubFrameResolve };
+			for (CFullscreenPass* pPass : passes)
+			{
+				pPass->SetRenderTarget(0, nullptr);
+				pPass->SetTexture(0, CRendererResources::s_ptexBlack);
+			}
+			m_bSubFramePassesBound = false;
+			++m_subFrameGeneration;
+		}
+		return;
+	}
+
+	CTexture* pHDRTarget = m_graphicsPipelineResources.m_pTexHDRTarget;
+
+	CSceneReferredExport::SSubFrameStep step;
+	if (!exporter.BeginSubFrame(m_graphicsPipeline, pHDRTarget->GetWidth(), pHDRTarget->GetHeight(), step))
+		return;
+
+	PROFILE_LABEL_SCOPE("SCENE_REFERRED_EXPORT_SUBFRAME");
+
+	m_bSubFramePassesBound = true;
+
+	// One shader three ways: this render scaled by its share and written over the sum (the first
+	// render of a frame), the same added to it, and the sum copied back, divided by the shares it
+	// holds.
+	// A capture that samples the pupil sums the same way with two more shaders: every render is
+	// also weighted per pixel by whether its point of the pupil clears the lens barrel there (the
+	// cat-eye), the weight is summed in alpha, and the copy back divides by it.
+	enum { eTech_Plain = 0, eTech_PupilSum, eTech_PupilResolve };
+	const Vec4 vSize(1.0f / (float)pHDRTarget->GetWidth(), 1.0f / (float)pHDRTarget->GetHeight(), 0.0f, 0.0f);
+
+	const auto execute = [this, &step, &vSize](CFullscreenPass& pass, CTexture* pSrc, CTexture* pDst, bool bAdd, int nTech, float fScale)
+	{
+		if (pass.IsDirty(pSrc->GetTextureID(), pDst->GetTextureID(), m_subFrameGeneration, nTech))
+		{
+			static CCryNameTSCRC techPlain("SceneReferredSubFrame");
+			static CCryNameTSCRC techPupilSum("SceneReferredSubFramePupil");
+			static CCryNameTSCRC techPupilResolve("SceneReferredSubFramePupilResolve");
+			const CCryNameTSCRC& techSubFrame = (nTech == eTech_PupilSum) ? techPupilSum : ((nTech == eTech_PupilResolve) ? techPupilResolve : techPlain);
+			pass.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+			pass.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+			pass.SetTechnique(CShaderMan::s_shHDRPostProcess, techSubFrame, 0);
+			pass.SetRenderTarget(0, pDst);
+			pass.SetState(bAdd ? (GS_NODEPTHTEST | GS_BLSRC_ONE | GS_BLDST_ONE) : GS_NODEPTHTEST);
+			pass.SetTexture(0, pSrc);
+		}
+
+		static CCryNameR subFrameParamsName("SubFrameParams");
+		static CCryNameR subFramePupilName("SubFramePupil");
+		pass.BeginConstantUpdate();
+		if (nTech != eTech_PupilResolve)
+			pass.SetConstant(subFrameParamsName, Vec4(fScale, 0.0f, vSize.x, vSize.y), eHWSC_Pixel);
+		if (nTech == eTech_PupilSum)
+			pass.SetConstant(subFramePupilName, step.vPupil, eHWSC_Pixel);
+		pass.Execute();
+	};
+
+	const int nSumTech = step.bPupil ? eTech_PupilSum : eTech_Plain;
+	if (step.bFirst)
+		execute(m_passSubFrameFirst, pHDRTarget, step.pAccum, false, nSumTech, step.fWeight);
+	else
+		execute(m_passSubFrameAdd, pHDRTarget, step.pAccum, true, nSumTech, step.fWeight);
+
+	// The last render of the output frame: from here on this frame IS the average. Everything
+	// below the call site - the downsamples, auto exposure, bloom, the glare family, the tone map
+	// and the export tap - sees it and nothing else.
+	if (step.bResolve)
+		execute(m_passSubFrameResolve, step.pAccum, pHDRTarget, false, step.bPupil ? eTech_PupilResolve : eTech_Plain, step.fResolve);
+}
+
 void CToneMappingStage::ExecuteDebug()
 {
 	FUNCTION_PROFILER_RENDERER();

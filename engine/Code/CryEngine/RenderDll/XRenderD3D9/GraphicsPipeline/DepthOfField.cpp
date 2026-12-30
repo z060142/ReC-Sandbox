@@ -3,8 +3,12 @@
 #include "StdAfx.h"
 #include "DepthOfField.h"
 #include "D3DPostProcess.h"
+#include "SceneReferredExport.h"
 
 #include <algorithm>
+
+// Gather v2: the tile size has to match DOFV2_TILE in DepthOfField.cfx
+static const int kDofV2TileSize = 8;
 
 float NGon_Rad(float theta, float n)
 {
@@ -378,6 +382,34 @@ void CDepthOfFieldStage::Execute()
 
 	PROFILE_LABEL_SCOPE("DOF");
 
+	// An EXR capture that samples the pupil (MotionBlurDofSpec.md 7.4). The render in progress was
+	// taken through one point of the aperture, so the lens itself is in the average of the renders
+	// and what this stage adds is only the small disc that point stands for. The pupil effects of
+	// the gather and the splat describe the WHOLE opening and would be applied to every small disc
+	// as if it were one: the barrel clip moves to the sum, which knows where on the opening each
+	// render was, and the flaws that are not sampled are left out.
+	CSceneReferredExport& pupilExporter = CSceneReferredExport::Get();
+	CSceneReferredExport::SPupilRender pupilRender;
+	const bool  bPupilRender = pupilExporter.GetPupilRender(m_graphicsPipeline, pupilRender);
+	const float fPupilResidual = bPupilRender ? pupilRender.fResidual : 1.0f;
+	// The lens as the user set it, for the capture: resolved before anything is switched off.
+	const Vec4  vPupilFieldFull = ResolveFieldPupil(dofParams.fCatEye, dofParams.fPupilScale, dofParams.fComa, dofParams.fAstigmatism);
+	if (bPupilRender)
+	{
+		if ((dofParams.fComa != 0.0f || dofParams.fAstigmatism != 0.0f || dofParams.fSphericalAberration != 0.0f ||
+		     dofParams.fAxialChromatic != 0.0f || dofParams.fFieldCurvature != 0.0f) && pupilExporter.ClaimPupilFlawNotice())
+		{
+			CryLogAlways("[EXR] pupil sampling: coma, astigmatism, spherical and axial chromatic aberration and "
+			             "field curvature are not sampled - they are off in this capture");
+		}
+		dofParams.fCatEye = 0.0f;
+		dofParams.fComa = 0.0f;
+		dofParams.fAstigmatism = 0.0f;
+		dofParams.fSphericalAberration = 0.0f;
+		dofParams.fAxialChromatic = 0.0f;
+		dofParams.fFieldCurvature = 0.0f;
+	}
+
 	CShader* pShader = CShaderMan::s_shPostDepthOfField; // s_shPostMotionBlur;
 
 	Vec4 vFocus = dofParams.vFocus;
@@ -523,7 +555,12 @@ void CDepthOfFieldStage::Execute()
 	// shader keeps full precision. r_DepthOfFieldLensModelJitter 2 pins it to 0 (a frozen
 	// pattern, for telling tap structure apart from TAA ghosting).
 	const bool  bStaticJitter = (CRenderer::CV_r_DofLensModelJitter > 1.5f);
-	const float fJitterFrame  = bStaticJitter ? 0.0f : (float)(SPostEffectsUtils::m_iFrameCounter & 1023);
+	// An EXR capture that averages several renders per frame steps the phase with the render and
+	// starts it again at every output frame: the pattern converges inside a frame and is the same
+	// in the next, which is what the frozen phase of a one-render capture is for.
+	const int   nExportPhase  = CSceneReferredExport::Get().GetSubFramePhase();
+	const float fJitterFrame  = (nExportPhase >= 0) ? (float)nExportPhase
+	                                                : (bStaticJitter ? 0.0f : (float)(SPostEffectsUtils::m_iFrameCounter & 1023));
 	// x = that cap; y is the tap jitter amplitude and is filled per gather pass (it scales with
 	// the tap spacing, which differs between the two iterations); z = the jitter's frame phase.
 	Vec4 vDofLensModel2(fLensPhysCapUnits, 0.0f, fJitterFrame, 0.0f);
@@ -557,7 +594,8 @@ void CDepthOfFieldStage::Execute()
 		const float fSensorW = max(dofParams.fSensorWidthMM, 1.0f);
 
 		// 1000 turns the metres of f^2 / (d_f - f) into the millimetres the sensor is measured in.
-		const float K = 0.5f * (f_m * f_m * 1000.0f) * fFrameW / (fNGeo * (d_f - f_m) * fSensorW * fUnitPx);
+		// A pupil capture's render keeps the disc of one point of the opening; 1 everywhere else.
+		const float K = 0.5f * (f_m * f_m * 1000.0f) * fFrameW / (fNGeo * (d_f - f_m) * fSensorW * fUnitPx) * fPupilResidual;
 
 		// The cap's sign is the debug flag: a kernel reach is positive by construction, so its
 		// sign is the one free bit in a constant that has no free lane left.
@@ -651,6 +689,50 @@ void CDepthOfFieldStage::Execute()
 	const bool  bGatherMaskDomain = bShapeTexForGather && fIrisRadius > 0.35f;
 	const bool  bMaskKernel = bGatherMaskDomain && EnsureMaskKernelCDF(dofParams.pBokehShapeTex->GetName(), fIrisRadius);
 	m_maskRotation = dofParams.fMaskRotation;
+
+	// What a pupil capture needs from the lens, every frame it is armed: the size of the opening
+	// in the picture and N points spread over it - the Hammersley set through the same two
+	// mappings the gather taps come from, so the average of the renders has the outline the
+	// gather and the splat draw.
+	if (bLensModel)
+	{
+		const int nPupilPoints = pupilExporter.GetPupilPointCount(m_graphicsPipeline);
+		if (nPupilPoints > 0)
+		{
+			m_pupilPoints.resize(nPupilPoints);
+			for (int i = 0; i < nPupilPoints; ++i)
+			{
+				const float u = ((float)i + 0.5f) / (float)nPupilPoints;
+				const float v = RadicalInverse2((uint32)i);
+				Vec4 t(u, v, 0.0f, 0.0f);
+				const Vec4 vTap = bMaskKernel ? SampleMaskKernelTap(u, v) : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
+				m_pupilPoints[i] = Vec2(vTap.x, vTap.y);
+			}
+			// An iris is centred on the lens axis and a handful of points of it is not quite: move
+			// their centre of gravity there, or everything out of focus sits a pixel or two beside
+			// where the lens puts it. A mask keeps its own centre of gravity - it is part of its
+			// shape, and the gather's taps carry it too.
+			if (!bMaskKernel)
+			{
+				Vec2 vCentre(0.0f, 0.0f);
+				for (const Vec2& vPoint : m_pupilPoints)
+					vCentre += vPoint;
+				vCentre /= (float)nPupilPoints;
+				for (Vec2& vPoint : m_pupilPoints)
+					vPoint -= vCentre;
+			}
+
+			CSceneReferredExport::SLensPupil lens;
+			// K is the blur radius at infinity in gather units; the residual is taken out again,
+			// because the capture wants the lens and not what this render kept of it.
+			lens.fInfinityRadius = 2.0f * (vDofLensModel.x / fPupilResidual) * fUnitPx / fFrameW;
+			lens.fFocusDistance = vDofLensModel.y;
+			lens.fSqueeze = fSqueeze;
+			lens.fCatEyeOffset = vPupilFieldFull.x;
+			lens.fBarrel = vPupilFieldFull.y;
+			pupilExporter.PublishLensPupil(lens, m_pupilPoints.data(), nPupilPoints);
+		}
+	}
 
 	// Domain transitions were previously silent, which made mask-kernel dropouts (CDF
 	// fallback, texture unbinds, f-number crossing) look like timing bugs. One line per
@@ -788,6 +870,95 @@ void CDepthOfFieldStage::Execute()
 		}
 	}
 
+	// ---------------------------------------------------------------------------------------
+	// Gather v2 (r_DepthOfFieldGatherMethod 1): tiles of its own and two coarser levels of the
+	// colour layers. Lens model only. With the method at 0 none of this runs and every pass
+	// below gets the constants and textures it always got.
+	// ---------------------------------------------------------------------------------------
+	static CCryNameR dofV2ParamsName("vDofV2Params");
+	static CCryNameR dofV2TileName("vDofV2Tile");
+
+	CTexture* const pHalfCoC = m_graphicsPipelineResources.m_pTexSceneCoC[0];
+	const bool bGatherV2 = bLensModel && CRenderer::CV_r_DofGatherMethod == 1 &&
+	                       AcquireV2Tiles(pHalfCoC->GetWidth(), pHalfCoC->GetHeight());
+	const float fV2Cap = clamp_tpl(CRenderer::CV_r_DofGatherMaxCoC, fLensGatherCap, 32.0f);
+	const int nV2Features = bGatherV2 ? (CRenderer::CV_r_DofGatherFeatures & 63) : 0;
+	// x = half resolution pixels of disc radius per unit of circle of confusion
+	const Vec4 vDofV2Params(fUnitPx * 0.5f, fV2Cap, (float)nV2Features, bGatherV2 ? (float)CRenderer::CV_r_DofGatherDebug : 0.0f);
+	const Vec4 vDofV2TileLast((float)(m_v2TileWidth - 1), (float)(m_v2TileHeight - 1), 0.0f, 0.0f);
+
+	if (bGatherV2)
+	{
+		{
+			PROFILE_LABEL_SCOPE("GATHER V2 TILES");
+
+			// Astigmatism stretches the disc along one axis and coma pushes taps outwards
+			const float fReachScale = 1.0f + fabsf(vFieldPupil.w) + fabsf(vFieldPupil.z);
+			const int nDilate = clamp_tpl((int)ceilf(fV2Cap * vDofV2Params.x * fReachScale / (float)kDofV2TileSize) + 1, 1, 6);
+
+			if (m_passV2Tile.IsDirty(m_v2TileGeneration, pHalfCoC->GetTextureID()))
+			{
+				static CCryNameTSCRC techTile("DofV2Tile");
+				m_passV2Tile.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+				m_passV2Tile.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+				m_passV2Tile.SetTechnique(pShader, techTile, 0);
+				m_passV2Tile.SetRenderTarget(0, m_pTexV2Tile[0]);
+				m_passV2Tile.SetState(GS_NODEPTHTEST);
+				m_passV2Tile.SetTexture(0, pHalfCoC);
+			}
+
+			m_passV2Tile.BeginConstantUpdate();
+			m_passV2Tile.SetConstant(dofV2TileName, Vec4((float)(pHalfCoC->GetWidth() - 1), (float)(pHalfCoC->GetHeight() - 1), 0.0f, 0.0f), eHWSC_Pixel);
+			m_passV2Tile.Execute();
+
+			if (m_passV2TileDilate.IsDirty(m_v2TileGeneration))
+			{
+				static CCryNameTSCRC techDilate("DofV2TileDilate");
+				m_passV2TileDilate.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+				m_passV2TileDilate.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+				m_passV2TileDilate.SetTechnique(pShader, techDilate, 0);
+				m_passV2TileDilate.SetRenderTarget(0, m_pTexV2Tile[1]);
+				m_passV2TileDilate.SetState(GS_NODEPTHTEST);
+				m_passV2TileDilate.SetTexture(0, m_pTexV2Tile[0]);
+			}
+
+			m_passV2TileDilate.BeginConstantUpdate();
+			m_passV2TileDilate.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
+			m_passV2TileDilate.SetConstant(dofV2TileName, Vec4(vDofV2TileLast.x, vDofV2TileLast.y, (float)nDilate, fReachScale), eHWSC_Pixel);
+			m_passV2TileDilate.Execute();
+		}
+
+		if (nV2Features & 2)
+		{
+			PROFILE_LABEL_SCOPE("GATHER V2 LEVELS");
+
+			// The quarter and eighth resolution targets of the screen space reflections, which
+			// are done with them long before this stage runs
+			for (int i = 0; i < 2; ++i)
+			{
+				CTexture* const pSrcNear = m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i][0];
+				CTexture* const pSrcFar = m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i][1];
+
+				if (m_passV2Level[i].IsDirty(pSrcNear->GetTextureID(), m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][0]->GetTextureID()))
+				{
+					static CCryNameTSCRC techLevel("DofV2Level");
+					m_passV2Level[i].SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+					m_passV2Level[i].SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+					m_passV2Level[i].SetTechnique(pShader, techLevel, 0);
+					m_passV2Level[i].SetRenderTarget(0, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][0]);
+					m_passV2Level[i].SetRenderTarget(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][1]);
+					m_passV2Level[i].SetState(GS_NODEPTHTEST);
+					m_passV2Level[i].SetTexture(0, pSrcNear);
+					m_passV2Level[i].SetTexture(1, pSrcFar);
+				}
+
+				m_passV2Level[i].BeginConstantUpdate();
+				m_passV2Level[i].SetConstant(dofV2TileName, Vec4((float)(pSrcNear->GetWidth() - 1), (float)(pSrcNear->GetHeight() - 1), 0.0f, 0.0f), eHWSC_Pixel);
+				m_passV2Level[i].Execute();
+			}
+		}
+	}
+
 	{
 		// 1st gather pass
 		{
@@ -801,13 +972,20 @@ void CDepthOfFieldStage::Execute()
 			const float fRecipTaps = 1.0f / ((float)nSquareTapsSide - 1.0f);
 
 			Vec4 vTaps[11 * 11];
-			for (int32 y = 0; y < nSquareTapsSide; ++y)
+			if (bGatherV2)
 			{
-				for (int32 x = 0; x < nSquareTapsSide; ++x)
+				BuildV2RingTaps(vTaps, bMaskKernel, fNumApertureSides, fIrisExponent, fBladeRotation);
+			}
+			else
+			{
+				for (int32 y = 0; y < nSquareTapsSide; ++y)
 				{
-					Vec4 t = Vec4(x * fRecipTaps, y * fRecipTaps, 0, 0);
-					vTaps[x + y * nSquareTapsSide] = bMaskKernel ? SampleMaskKernelTap(((float)(x + y * nSquareTapsSide) + 0.5f) / (float)(nSquareTapsSide * nSquareTapsSide), RadicalInverse2((uint32)(x + y * nSquareTapsSide)))
-					                                             : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
+					for (int32 x = 0; x < nSquareTapsSide; ++x)
+					{
+						Vec4 t = Vec4(x * fRecipTaps, y * fRecipTaps, 0, 0);
+						vTaps[x + y * nSquareTapsSide] = bMaskKernel ? SampleMaskKernelTap(((float)(x + y * nSquareTapsSide) + 0.5f) / (float)(nSquareTapsSide * nSquareTapsSide), RadicalInverse2((uint32)(x + y * nSquareTapsSide)))
+						                                             : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
+					}
 				}
 			}
 
@@ -820,7 +998,35 @@ void CDepthOfFieldStage::Execute()
 
 			PROFILE_LABEL_SCOPE("FAR/NEAR LAYER");
 
-			if (m_passGather0.IsDirty(nLensRTMask))
+			// Gather v2 writes the same three targets from its own technique
+			CFullscreenPass& passGather = bGatherV2 ? m_passV2Gather : m_passGather0;
+			const bool bV2Levels = (nV2Features & 2) != 0;
+
+			if (bGatherV2)
+			{
+				if (m_passV2Gather.IsDirty(m_v2TileGeneration, bV2Levels))
+				{
+					static CCryNameTSCRC techDofV2("DofV2");
+					m_passV2Gather.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+					m_passV2Gather.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+					m_passV2Gather.SetTechnique(pShader, techDofV2, 0);
+					m_passV2Gather.SetRenderTarget(0, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][2]);
+					m_passV2Gather.SetRenderTarget(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][3]);
+					m_passV2Gather.SetRenderTarget(2, m_graphicsPipelineResources.m_pTexSceneCoCTemp);
+					m_passV2Gather.SetState(GS_NODEPTHTEST);
+
+					m_passV2Gather.SetTexture(0, m_pTexV2Tile[1]);
+					m_passV2Gather.SetTexture(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][0]);
+					m_passV2Gather.SetTexture(2, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][1]);
+					// Without the levels the shader only ever reads level 0; the slots still need a texture
+					m_passV2Gather.SetTexture(3, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 1 : 0][0]);
+					m_passV2Gather.SetTexture(4, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 1 : 0][1]);
+					m_passV2Gather.SetTexture(5, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 2 : 0][0]);
+					m_passV2Gather.SetTexture(6, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 2 : 0][1]);
+					m_passV2Gather.SetSampler(0, EDefaultSamplerStates::LinearClamp);
+				}
+			}
+			else if (m_passGather0.IsDirty(nLensRTMask))
 			{
 				static CCryNameTSCRC techDOF("Dof");
 				m_passGather0.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
@@ -840,15 +1046,25 @@ void CDepthOfFieldStage::Execute()
 				m_passGather0.SetSampler(1, EDefaultSamplerStates::LinearClamp);
 			}
 
-			m_passGather0.BeginConstantUpdate();
+			passGather.BeginConstantUpdate();
 			vDofParams1.z = (float)(nSquareTapsSide * nSquareTapsSide);
-			m_passGather0.SetConstant(dofFocusParam0Name, vDofParams0, eHWSC_Pixel);
-			m_passGather0.SetConstant(dofFocusParam1Name, vDofParams1, eHWSC_Pixel);
-			m_passGather0.SetConstantArray(dofTapsName, vTaps, nSquareTapsSide * nSquareTapsSide, eHWSC_Pixel);
-			m_passGather0.SetConstant(dofFieldPupilName, vFieldPupil, eHWSC_Pixel);
-			m_passGather0.SetConstant(dofFieldPupil2Name, vFieldPupil2, eHWSC_Pixel);
-			m_passGather0.SetConstant(dofAxialChromaticName, vAxialChromatic, eHWSC_Pixel);
-			m_passGather0.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
+			passGather.SetConstant(dofFocusParam0Name, vDofParams0, eHWSC_Pixel);
+			passGather.SetConstant(dofFocusParam1Name, vDofParams1, eHWSC_Pixel);
+			passGather.SetConstantArray(dofTapsName, vTaps, nSquareTapsSide * nSquareTapsSide, eHWSC_Pixel);
+			passGather.SetConstant(dofFieldPupilName, vFieldPupil, eHWSC_Pixel);
+			passGather.SetConstant(dofFieldPupil2Name, vFieldPupil2, eHWSC_Pixel);
+			passGather.SetConstant(dofAxialChromaticName, vAxialChromatic, eHWSC_Pixel);
+			if (bGatherV2)
+			{
+				// The same constant with the reach cap of v2 in place of the stock one
+				passGather.SetConstant(dofLensModelName, Vec4(vDofLensModel.x, vDofLensModel.y, (vDofLensModel.z < 0.0f) ? -fV2Cap : fV2Cap, vDofLensModel.w), eHWSC_Pixel);
+				passGather.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
+				passGather.SetConstant(dofV2TileName, vDofV2TileLast, eHWSC_Pixel);
+			}
+			else
+			{
+				passGather.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
+			}
 			// Jitter amplitude: half the tap spacing. The taps are a square grid mapped onto the
 			// unit disc, so the spacing there is 2 / side and half of it is 1 / side - the largest
 			// offset that keeps a tap inside its own stratum, which is what makes the jitter
@@ -867,9 +1083,9 @@ void CDepthOfFieldStage::Execute()
 				vGather0Lens2.y = fJitterAmount / (float)nSquareTapsSide;
 				if (bMaskKernel)
 					vGather0Lens2.y *= 0.25f;
-				m_passGather0.SetConstant(dofLensModel2Name, vGather0Lens2, eHWSC_Pixel);
+				passGather.SetConstant(dofLensModel2Name, vGather0Lens2, eHWSC_Pixel);
 			}
-			m_passGather0.Execute();
+			passGather.Execute();
 
 			// The tap count is the one number that says whether the dense kernel actually reached
 			// the shader, so it rides the existing kernel line.
@@ -959,7 +1175,9 @@ void CDepthOfFieldStage::Execute()
 		{
 			PROFILE_LABEL_SCOPE("COMPOSITE");
 
-			if (m_passComposition.IsDirty(nLensRTMask))
+			CTexture* const pV2TileBind = bGatherV2 ? m_pTexV2Tile[1].get() : CRendererResources::s_ptexBlack;
+
+			if (m_passComposition.IsDirty(nLensRTMask, pV2TileBind->GetTextureID(), m_v2TileGeneration))
 			{
 				static CCryNameTSCRC techCompositeDof("CompositeDof");
 				m_passComposition.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
@@ -974,6 +1192,7 @@ void CDepthOfFieldStage::Execute()
 
 				m_passComposition.SetTexture(0, m_graphicsPipelineResources.m_pTexLinearDepth);
 				m_passComposition.SetTexture(4, m_graphicsPipelineResources.m_pTexSceneTarget);
+				m_passComposition.SetTexture(5, pV2TileBind);
 				m_passComposition.SetSampler(0, EDefaultSamplerStates::PointClamp);
 				// The composite recomputes the circle of confusion, which now needs the field
 				// vector, i.e. PS_ScreenSize from the per-view constant buffer.
@@ -990,6 +1209,9 @@ void CDepthOfFieldStage::Execute()
 			m_passComposition.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
 			// LensModelCoC clamps to the physical cap, so every pass that calls it needs it.
 			m_passComposition.SetConstant(dofLensModel2Name, vDofLensModel2, eHWSC_Pixel);
+			// z is 0 unless gather v2 runs, and the composite then does what it always did
+			m_passComposition.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
+			m_passComposition.SetConstant(dofV2TileName, vDofV2TileLast, eHWSC_Pixel);
 			m_passComposition.Execute();
 		}
 	}
@@ -1052,6 +1274,86 @@ void CDepthOfFieldStage::ReleaseSplatLayers()
 	m_splatLayerHeight = 0;
 }
 
+bool CDepthOfFieldStage::AcquireV2Tiles(int halfWidth, int halfHeight)
+{
+	const int width = (halfWidth + kDofV2TileSize - 1) / kDofV2TileSize;
+	const int height = (halfHeight + kDofV2TileSize - 1) / kDofV2TileSize;
+	if (width <= 0 || height <= 0)
+		return false;
+
+	if (m_pTexV2Tile[0] && m_pTexV2Tile[1] && m_v2TileWidth == width && m_v2TileHeight == height)
+		return true;
+
+	ReleaseV2Tiles();
+
+	const uint32 flags = FT_NOMIPS | FT_DONT_STREAM | FT_USAGE_RENDERTARGET;
+	const std::string name0 = "$DofV2Tile0" + m_graphicsPipeline.GetUniqueIdentifierName();
+	const std::string name1 = "$DofV2Tile1" + m_graphicsPipeline.GetUniqueIdentifierName();
+
+	m_pTexV2Tile[0] = CTexture::GetOrCreateRenderTarget(name0.c_str(), width, height, Clr_Transparent, eTT_2D, flags, eTF_R16G16B16A16F);
+	m_pTexV2Tile[1] = CTexture::GetOrCreateRenderTarget(name1.c_str(), width, height, Clr_Transparent, eTT_2D, flags, eTF_R16G16B16A16F);
+
+	if (!CTexture::IsTextureExist(m_pTexV2Tile[0]) || !CTexture::IsTextureExist(m_pTexV2Tile[1]))
+	{
+		ReleaseV2Tiles();
+		return false;
+	}
+
+	m_v2TileWidth = width;
+	m_v2TileHeight = height;
+	++m_v2TileGeneration;
+	return true;
+}
+
+void CDepthOfFieldStage::ReleaseV2Tiles()
+{
+	m_pTexV2Tile[0].reset();
+	m_pTexV2Tile[1].reset();
+	m_v2TileWidth = 0;
+	m_v2TileHeight = 0;
+}
+
+// The 121 taps of gather v2: the centre and five rings of 8, 16, 24, 32 and 40, every tap
+// standing for the same area of the pupil. The shader relies on the order - the first 49 taps
+// are the centre and three rings, which it spreads over the whole disc for its sparser loop.
+// A mask kernel has no rings of its own: its taps are sorted by radius, which puts them in the
+// same order.
+void CDepthOfFieldStage::BuildV2RingTaps(Vec4* pTaps, bool bMaskKernel, float blades, float shapeExponent, float rotation) const
+{
+	const int nRings = 5;
+	const int nTaps = 121;
+
+	if (bMaskKernel)
+	{
+		for (int i = 0; i < nTaps; ++i)
+			pTaps[i] = SampleMaskKernelTap(((float)i + 0.5f) / (float)nTaps, RadicalInverse2((uint32)i));
+
+		std::sort(pTaps, pTaps + nTaps, [](const Vec4& a, const Vec4& b)
+		{
+			return a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y;
+		});
+		return;
+	}
+
+	pTaps[0] = Vec4(0.0f, 0.0f, powf(NGon_Rad(-rotation, blades), shapeExponent), 0.0f);
+
+	int n = 1;
+	for (int k = 1; k <= nRings; ++k)
+	{
+		const int nCount = 8 * k;
+		// The rim of the disc is half a ring spacing past the last ring
+		const float fRadius = (float)k / ((float)nRings + 0.5f);
+		for (int j = 0; j < nCount; ++j)
+		{
+			// Every ring starts at another angle, so the taps do not line up along spokes
+			const float fAngle = gf_PI2 * ((float)j + 0.618f * (float)k) / (float)nCount;
+			const float fPolyRad = powf(NGon_Rad(fAngle - rotation, blades), shapeExponent);
+			const float rr = fRadius * fPolyRad;
+			pTaps[n++] = Vec4(rr * cosf(fAngle), rr * sinf(fAngle), fPolyRad, 0.0f);
+		}
+	}
+}
+
 // The ghost layer. Same size and format as the splat layers - the ghost draws are rasterized at
 // native layer resolution, so anything smaller would only cost the discs their edges - but its
 // own allocation, because it must survive past the splat overlay: it is added to the frame after
@@ -1096,6 +1398,7 @@ void CDepthOfFieldStage::Resize(int renderWidth, int renderHeight)
 	ReleaseSplatLayers();
 	ReleaseGhostLayer();
 	ReleaseSpriteBudgetTargets();
+	ReleaseV2Tiles();
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////

@@ -1,0 +1,144 @@
+From 4856a23839f945c9d454099bc1d7d96d3518f7d6 Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Thu, 31 Dec 2026 02:12:10 +0800
+Subject: [PATCH 329/329] feat: motion blur v2 gives back the textures it does
+ not use
+
+The textures of the filter, of its half resolution path and of the frame
+history are each released after 120 frames without use and created again
+when needed.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../GraphicsPipeline/MotionBlur.cpp           | 58 +++++++++++++++++++
+ .../XRenderD3D9/GraphicsPipeline/MotionBlur.h |  7 +++
+ .../CinematicCamera/docs/ConsoleReference.md  |  3 +
+ 3 files changed, 68 insertions(+)
+
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index 6268fbd4..0dd1db96 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -25,6 +25,57 @@ float CMotionBlurStage::ComputeMotionScale()
+ 	return exposureTime / timeStep;
+ }
+ 
++// Runs every frame, also when the stage does not. A group of textures that was not used for a
++// while (the filter was switched back, the shutter time became shorter than a frame, the half
++// resolution path was turned off) gives its memory back. The texture objects stay, and the
++// Prepare functions create the device textures again - counting a new generation, which makes
++// every pass that reads them set itself up again.
++void CMotionBlurStage::Update()
++{
++	auto release = [](_smart_ptr<CTexture>& pTex)
++	{
++		if (CTexture::IsTextureExist(pTex))
++			pTex->ReleaseDeviceTexture(false);
++	};
++
++	for (int group = 0; group < eV2Group_Count; ++group)
++	{
++		if (m_v2IdleFrames[group] > eV2ReleaseAfterFrames)
++			continue; // released already, or never created
++		if (++m_v2IdleFrames[group] <= eV2ReleaseAfterFrames)
++			continue;
++
++		if (group == eV2Group_Core)
++		{
++			release(m_pTexV2VelDepth);
++			release(m_pTexV2Tile8);
++			release(m_pTexV2Filtered);
++			for (int i = 0; i < 2; ++i)
++			{
++				release(m_pTexV2Tile[i]);
++				release(m_pTexV2TileInfo[i]);
++			}
++		}
++		else if (group == eV2Group_Half)
++		{
++			release(m_pTexV2TileHalf);
++			release(m_pTexV2HalfColor);
++			release(m_pTexV2HalfVelDepth);
++			for (int i = 0; i < 2; ++i)
++			{
++				release(m_pTexV2HalfFg[i]);
++				release(m_pTexV2HalfBg[i]);
++			}
++		}
++		else
++		{
++			for (int i = 0; i < eV2AccumSlots; ++i)
++				release(m_pTexV2Accum[i]);
++			release(m_pTexV2AccumFrame);
++		}
++	}
++}
++
+ void CMotionBlurStage::Execute()
+ {
+ 	FUNCTION_PROFILER_RENDERER();
+@@ -80,6 +131,10 @@ void CMotionBlurStage::Execute()
+ 		const bool bHalfRes = CRenderer::CV_r_MotionBlurHalfRes != 0 &&
+ 		                      PrepareV2HalfResources(m_graphicsPipelineResources.m_pTexHDRTarget->GetWidth(), m_graphicsPipelineResources.m_pTexHDRTarget->GetHeight());
+ 
++		m_v2IdleFrames[eV2Group_Core] = 0;
++		if (bHalfRes)
++			m_v2IdleFrames[eV2Group_Half] = 0;
++
+ 		m_v2MotionScale = ComputeMotionScale();
+ 
+ 		// Shutter open longer than a frame: each frame is blurred over its own step only, and
+@@ -90,7 +145,10 @@ void CMotionBlurStage::Execute()
+ 		                         PrepareV2AccumResources(m_graphicsPipelineResources.m_pTexHDRTarget->GetWidth(), m_graphicsPipelineResources.m_pTexHDRTarget->GetHeight());
+ 		const float accumFrames = m_v2MotionScale;
+ 		if (bAccumulate)
++		{
+ 			m_v2MotionScale = 1.0f;
++			m_v2IdleFrames[eV2Group_Accum] = 0;
++		}
+ 
+ 		ExecuteV2(mViewProjPrev, bCopyHDRTarget, vpWidth, vpHeight, bHalfRes);
+ 
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+index 9d892ce5..194fd0be 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+@@ -40,6 +40,7 @@ public:
+ 	}
+ 
+ 	void Execute();
++	void Update() final;
+ 
+ private:
+ 	float ComputeMotionScale();
+@@ -72,6 +73,12 @@ private:
+ 	_smart_ptr<CTexture> m_pTexV2Filtered;     // full resolution, filter output on its way to the post filter. a: blur amount, 0 = not written
+ 	int                  m_v2ResourceGeneration = 0;
+ 
++	// Frames since each group of textures was last used. Update() gives the memory of a group
++	// back when that is long ago; the next use creates it again.
++	enum EV2Group { eV2Group_Core, eV2Group_Half, eV2Group_Accum, eV2Group_Count };
++	enum { eV2ReleaseAfterFrames = 120 };
++	int                  m_v2IdleFrames[eV2Group_Count] = {};
++
+ 	// Shutter open longer than a frame: the blurred frames of the shutter time, averaged. A slot holds the
+ 	// mean of a few frames in a row, so that eight of them cover any shutter time.
+ 	enum { eV2AccumSlots = 8 };
+diff --git a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+index 056b03f4..b51e5b40 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
++++ b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+@@ -673,6 +673,9 @@ is longer than seven frames a texture holds the mean of several frames in a row.
+ starts again when the view turns by more than 30 degrees in one frame. An EXR capture that
+ averages sub-frames does not use it.
+ 
++The textures of the v2 filter, of its half resolution path and of the frame history are each
++given back when they were not used for 120 frames, and created again when they are needed.
++
+ ### r_MotionBlurMaxLength
+ 
+ | | |
+-- 
+2.47.1.windows.1
+

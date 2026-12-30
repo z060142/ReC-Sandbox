@@ -877,6 +877,23 @@ void CCinematicCameraComponent::ApplyDOF()
 		m_bDofParamsSaved = true;
 	}
 
+	// Gather v2 goes with the lens model. Asked for once and not held every frame, so typing
+	// r_DepthOfFieldGatherMethod 0 while the camera drives compares the two.
+	if (ICVar* pGather = gEnv->pConsole->GetCVar("r_DepthOfFieldGatherMethod"))
+	{
+		if (m_dof.bLensModelDof && !m_bDofGatherMethodSet)
+		{
+			m_savedDofGatherMethod = pGather->GetIVal();
+			pGather->Set(1);
+			m_bDofGatherMethodSet = true;
+		}
+		else if (!m_dof.bLensModelDof && m_bDofGatherMethodSet)
+		{
+			pGather->Set(m_savedDofGatherMethod);
+			m_bDofGatherMethodSet = false;
+		}
+	}
+
 	gEnv->p3DEngine->SetPostEffectParam("Dof_Active",             0.0f);
 	gEnv->p3DEngine->SetPostEffectParam("Dof_User_Active",        1.0f);
 	gEnv->p3DEngine->SetPostEffectParam("Dof_User_FocusDistance", (float)m_lens.focusDistance);
@@ -952,6 +969,13 @@ void CCinematicCameraComponent::ApplyDOF()
 
 void CCinematicCameraComponent::RestoreDOF()
 {
+	if (m_bDofGatherMethodSet)
+	{
+		if (ICVar* pGather = gEnv->pConsole->GetCVar("r_DepthOfFieldGatherMethod"))
+			pGather->Set(m_savedDofGatherMethod);
+		m_bDofGatherMethodSet = false;
+	}
+
 	if (!m_bDofParamsSaved)
 		return;
 
@@ -1340,6 +1364,17 @@ void CCinematicCameraComponent::ApplyFilmGrain()
 // The renderer's motion blur exposure window is 1 / r_MotionBlurShutterSpeed, so pointing
 // that cvar at the camera shutter closes the physics gap where shutter affected brightness
 // but not blur. 1/50 at 25 fps is the classic 180 degree look.
+//
+// Two stock limits stand between that window and the picture, and both are lifted while the
+// camera drives:
+// - r_MotionBlurCameraMotionScale (default 0.2) is not a strength, it is a cap on the length
+//   of the camera blur: 0.2 of the 1/20 screen tile, about 19 px at 1080p, which a 1/50
+//   shutter reaches on any ordinary pan. 1 gives camera motion the same reach as objects.
+// - r_MotionBlurMaxViewDist (default 16 m) is the distance past which an object no longer
+//   registers its previous matrix, so anything farther blurs as if it stood still.
+static const float kCineMBCameraMotionScale = 1.0f;
+static const float kCineMBMaxViewDist = 100.0f;
+
 void CCinematicCameraComponent::ApplyMotionBlur()
 {
 	if (!CanDriveRenderState())
@@ -1356,10 +1391,26 @@ void CCinematicCameraComponent::ApplyMotionBlur()
 	if (pShutter == nullptr || pMode == nullptr)
 		return;
 
+	ICVar* pCamScale = gEnv->pConsole->GetCVar("r_MotionBlurCameraMotionScale");
+	ICVar* pMaxDist = gEnv->pConsole->GetCVar("r_MotionBlurMaxViewDist");
+	ICVar* pMethod = gEnv->pConsole->GetCVar("r_MotionBlurMethod");
+
 	if (!m_bMBParamsSaved)
 	{
 		m_savedMBShutter = pShutter->GetFVal();
 		m_savedMBMode = pMode->GetIVal();
+		// The v2 filter is asked for once, here, and not held every frame: typing
+		// r_MotionBlurMethod 0 while the camera drives compares the two.
+		if (pMethod && !m_bMBMethodSet)
+		{
+			m_savedMBMethod = pMethod->GetIVal();
+			pMethod->Set(1);
+			m_bMBMethodSet = true;
+		}
+		if (pCamScale)
+			m_savedMBCamScale = pCamScale->GetFVal();
+		if (pMaxDist)
+			m_savedMBMaxViewDist = pMaxDist->GetFVal();
 		m_bMBParamsSaved = true;
 	}
 
@@ -1369,6 +1420,12 @@ void CCinematicCameraComponent::ApplyMotionBlur()
 	const float shutter = (float)max((int)m_body.shutterDenominator, 1);
 	if (fabs_tpl(pShutter->GetFVal() - shutter) > 0.01f)
 		pShutter->Set(shutter);
+
+	// Raised, never lowered: a larger value typed into the console stays.
+	if (pCamScale && pCamScale->GetFVal() < kCineMBCameraMotionScale)
+		pCamScale->Set(kCineMBCameraMotionScale);
+	if (pMaxDist && pMaxDist->GetFVal() < kCineMBMaxViewDist)
+		pMaxDist->Set(kCineMBMaxViewDist);
 }
 
 // Blackbody colour via the Tanner-Helland fit (input Kelvin, output linear-ish 0..1 RGB).
@@ -3223,6 +3280,13 @@ void CCinematicCameraComponent::RestoreViewfinder()
 
 void CCinematicCameraComponent::RestoreMotionBlur()
 {
+	if (m_bMBMethodSet)
+	{
+		if (ICVar* pMethod = gEnv->pConsole->GetCVar("r_MotionBlurMethod"))
+			pMethod->Set(m_savedMBMethod);
+		m_bMBMethodSet = false;
+	}
+
 	if (!m_bMBParamsSaved)
 		return;
 
@@ -3230,6 +3294,10 @@ void CCinematicCameraComponent::RestoreMotionBlur()
 		pShutter->Set(m_savedMBShutter);
 	if (ICVar* pMode = gEnv->pConsole->GetCVar("r_MotionBlur"))
 		pMode->Set(m_savedMBMode);
+	if (ICVar* pCamScale = gEnv->pConsole->GetCVar("r_MotionBlurCameraMotionScale"))
+		pCamScale->Set(m_savedMBCamScale);
+	if (ICVar* pMaxDist = gEnv->pConsole->GetCVar("r_MotionBlurMaxViewDist"))
+		pMaxDist->Set(m_savedMBMaxViewDist);
 	m_bMBParamsSaved = false;
 }
 

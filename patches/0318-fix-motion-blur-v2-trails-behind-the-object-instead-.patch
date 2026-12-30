@@ -1,0 +1,340 @@
+From 9f0e9e517233ca2504d65a8fc09159dbd5ae25f9 Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Tue, 29 Dec 2026 03:10:24 +0800
+Subject: [PATCH 318/329] fix: motion blur v2 trails behind the object instead
+ of reaching ahead of it
+
+The filter centred the trail on the pixel, so half of it lay where the object
+had not been yet. When a view turned by hand slowed down or stopped, that half
+reached out in front and pulled back.
+
+r_MotionBlurTrail (default 1) puts the trail behind the pixel: it ends where
+the object is in this frame and covers where it came from. 0 is the centred
+trail as before; the length is the same in both.
+
+A tile now also counts the eight tiles around it when it takes over a
+velocity and when it decides whether it is uniform. Pixels look their tile up
+a few pixels off, so a still or uniform tile beside an edge left single pixels
+of that edge wrong. This showed with the centred trail too, along edges that
+run with the motion.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../RenderDll/Common/RendererCVars.cpp        |  7 ++
+ .../RenderDll/Common/RendererCVars.h          |  1 +
+ .../GraphicsPipeline/MotionBlur.cpp           | 11 ++-
+ .../CinematicCamera/docs/ConsoleReference.md  | 20 ++++-
+ Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx | 80 ++++++++++++++-----
+ 5 files changed, 92 insertions(+), 27 deletions(-)
+
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+index bc60f689..5140abd2 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+@@ -361,6 +361,7 @@ float CRendererCVars::CV_r_MotionBlurShutterSpeed;
+ float CRendererCVars::CV_r_MotionBlurCameraMotionScale;
+ float CRendererCVars::CV_r_MotionBlurMaxViewDist;
+ float CRendererCVars::CV_r_MotionBlurMaxLength;
++float CRendererCVars::CV_r_MotionBlurTrail;
+ 
+ float CRendererCVars::CV_r_cloakLightScale;
+ float CRendererCVars::CV_r_cloakTransitionLightScale;
+@@ -1755,6 +1756,12 @@ void CRendererCVars::InitCVars()
+ 	               "Only mixes pixels that are both blurred; sharp pixels pass untouched.\n"
+ 	               "Default: 1");
+ 
++	REGISTER_CVAR3("r_MotionBlurTrail", CV_r_MotionBlurTrail, 1.0f, VF_NULL,
++	               "Where the trail of r_MotionBlurMethod 1 lies.\n"
++	               "1 - behind: it ends where the object is now and covers where it came from\n"
++	               "0 - centred on where the object is now, half of it ahead of the object\n"
++	               "Default: 1");
++
+ 	REGISTER_CVAR3("r_MotionBlurHalfRes", CV_r_MotionBlurHalfRes, 0, VF_NULL,
+ 	               "r_MotionBlurMethod 1 filters long trails at half resolution.\n"
+ 	               "Only tiles whose trail reaches more than 16 pixels to either side; everything else,\n"
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.h b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+index 042f3d6a..4f023ba4 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.h
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+@@ -594,6 +594,7 @@ public:
+ 	static float CV_r_MotionBlurCameraMotionScale;
+ 	static float CV_r_MotionBlurMaxViewDist;
+ 	static float CV_r_MotionBlurMaxLength;
++	static float CV_r_MotionBlurTrail;
+ 	static float CV_r_cloakLightScale;
+ 	static float CV_r_cloakTransitionLightScale;
+ 	static float CV_r_cloakFadeLightScale;
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index a8f5ba29..04300f2d 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -340,7 +340,9 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 	// Half extent of the longest smear, in pixels, and how many 32 px tiles it can cross.
+ 	const float maxLength = clamp_tpl(CRenderer::CV_r_MotionBlurMaxLength, 0.0f, 0.25f);
+ 	const float maxHalfPx = max(0.5f * maxLength * (float)width, 1.0f);
+-	const int dilateRadius = clamp_tpl((int)ceilf(maxHalfPx / 32.0f), 1, 6);
++	// 0: the trail is centred on the pixel, 1: it lies behind the pixel and is twice as far away
++	const float trail = clamp_tpl(CRenderer::CV_r_MotionBlurTrail, 0.0f, 1.0f);
++	const int dilateRadius = clamp_tpl((int)ceilf(maxHalfPx * (1.0f + trail) / 32.0f), 1, 12);
+ 
+ 	static const float kSamplePairs[3] = { 6.0f, 8.0f, 12.0f };
+ 	const float samplePairs = kSamplePairs[clamp_tpl(CRenderer::CV_r_MotionBlurQuality, 0, 2)];
+@@ -373,8 +375,9 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 	const float longTilePx = 16.0f;
+ 	// x: 0 no half resolution path, 1 the full resolution passes beside one, 2 the half resolution filter
+ 	// z: pixels of the pass per full resolution pixel
+-	const Vec4 halfParamsFull(bHalfRes ? 1.0f : 0.0f, longTilePx, 1.0f, 0.0f);
+-	const Vec4 halfParamsHalf(2.0f, longTilePx, 0.5f, 0.0f);
++	// w: r_MotionBlurTrail
++	const Vec4 halfParamsFull(bHalfRes ? 1.0f : 0.0f, longTilePx, 1.0f, trail);
++	const Vec4 halfParamsHalf(2.0f, longTilePx, 0.5f, trail);
+ 
+ 	{
+ 		PROFILE_LABEL_SCOPE("MB2 PACK");
+@@ -462,6 +465,7 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 
+ 		m_passV2Tile32.BeginConstantUpdate();
+ 		m_passV2Tile32.SetConstant(tileName, Vec4((float)(w8 - 1), (float)(h8 - 1), 0, 0), eHWSC_Pixel);
++		m_passV2Tile32.SetConstant(halfName, halfParamsFull, eHWSC_Pixel);
+ 		m_passV2Tile32.Execute();
+ 
+ 		if (m_passV2Dilate.IsDirty(m_v2ResourceGeneration, width, height))
+@@ -479,6 +483,7 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 
+ 		m_passV2Dilate.BeginConstantUpdate();
+ 		m_passV2Dilate.SetConstant(tileName, Vec4((float)(tileW - 1), (float)(tileH - 1), (float)dilateRadius, 0), eHWSC_Pixel);
++		m_passV2Dilate.SetConstant(halfName, halfParamsFull, eHWSC_Pixel);
+ 		m_passV2Dilate.Execute();
+ 
+ 		if (bHalfRes)
+diff --git a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+index e92c4228..0727b4c0 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
++++ b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+@@ -679,6 +679,19 @@ does not apply to it. `r_MotionBlurQuality` 0 / 1 / 2 takes 6 / 8 / 12 sample pa
+ Only mixes pixels that are both blurred; a sharp pixel next to a smear is left as it is. Set to 0
+ to see the raw sample pattern.
+ 
++### r_MotionBlurTrail
++
++| | |
++| --- | --- |
++| Default | 1 |
++| Purpose | Where the trail of the v2 filter lies: 1 behind the object, 0 centred on it. |
++
++With 1 the trail ends where the object is in this frame and covers where it came from while the
++shutter was open, as on film: nothing is drawn where the object has not been yet. With 0 the
++trail is centred on the object, half of it ahead: an object that stops, or a view turned by
++hand that slows down, shows the trail reaching out in front and pulling back. The length of the
++trail is the same in both. Values in between move it gradually.
++
+ ### r_MotionBlurHalfRes
+ 
+ | | |
+@@ -690,8 +703,11 @@ Applies to 32 pixel tiles whose trail reaches more than 16 pixels to either side
+ and still tiles are filtered at full resolution as before. Inside such a tile a pixel that does
+ not move itself keeps its full resolution colour, and only what smears over it comes from half
+ resolution. What is lost is detail across the direction of motion inside the blurred object: a
+-one pixel line that runs along the motion comes out two pixels wide and fainter. Off by default;
+-`r_MotionBlurDebug 1` tints the tiles it applies to blue.
++one pixel line that runs along the motion comes out two pixels wide and fainter. Where a fast
++object passes over a still background, a line one or two pixels wide along the edge the trail
++starts from keeps the background unblurred; `r_MotionBlurTrail 1` makes that line more visible,
++because the trail is densest there. Off by default; `r_MotionBlurDebug 1` tints the tiles it
++applies to blue.
+ 
+ ### r_MotionBlurDebug
+ 
+diff --git a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+index 9329024d..1f78dd17 100644
+--- a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+@@ -256,8 +256,10 @@ technique VelocityTileNeighborhood
+ // Motion blur v2 (r_MotionBlurMethod 1)
+ //
+ // Every length is in pixels of the render target, never in UV, so both axes agree. A velocity
+-// is stored as the HALF extent of the smear: during the exposure a pixel at p covers
+-// p - h .. p + h. All sampling patterns are fixed in time: an animated pattern is noise that
++// is stored as the HALF extent h of the smear, pointing to where the pixel came from. With the
++// trail t (r_MotionBlurTrail) a pixel at p covers p + (t - 1) h .. p + (t + 1) h during the
++// exposure: around itself with 0, from itself back along its path with 1.
++// All sampling patterns are fixed in time: an animated pattern is noise that
+ // the engine's temporal AA modes do not average away when the camera rests (see the note in
+ // ScreenSpaceObscurance.cpp).
+ /////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -275,6 +277,7 @@ float4 vMBv2Half;    // r_MotionBlurHalfRes. x: 0 off, 1 a full resolution pass
+                      // path (long tiles are not its business), 2 the half resolution filter;
+                      // y: half extent (px) above which a tile is long;
+                      // z: pixels of this pass per full resolution pixel (1 or 0.5)
++                     // w: r_MotionBlurTrail
+ float4 vMBv2HalfLast; // xy: last valid texel of the half resolution targets
+ 
+ /////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -391,11 +394,15 @@ technique MotionBlurV2Tile8
+ 
+ // How much a velocity qualifies as the second direction of a tile: its length, scaled down
+ // the closer it runs to the primary direction. Within 5 degrees there is no second direction.
++//
++// Centred, a smear the other way round is the same smear. Trailing it lies on the other side
++// of its pixels, and counts as a direction of its own.
+ float MBv2SecondaryWeight(float2 v, float2 primaryDir)
+ {
+ 	const float len = length(v);
+-	const float c = abs(dot(v, primaryDir)) / max(len, 1e-4);
+-	const float s = 1.0 - c;
++	const float d = dot(v, primaryDir) / max(len, 1e-4);
++	const float c = lerp(abs(d), d, vMBv2Half.w);
++	const float s = min(1.0 - c, 1.0);
+ 	return (c > 0.9962) ? 0.0 : len * s * s;
+ }
+ 
+@@ -482,6 +489,22 @@ bool MBv2Reaches(float2 p, float2 h)
+ 	return d < MBV2_TILE_SIZE - 0.5;
+ }
+ 
++// The same for a smear that lies r_MotionBlurTrail of its half extent behind its tile. It also
++// answers where the samples of a tile land: those lie the same way round, seen from the other end.
++//
++// The eight tiles around one always count. A pixel looks its tile up to 8 pixels off
++// (MBv2TileCoord), so a tile is also what the nearest pixels of its neighbours filter with,
++// whichever way the smear points: a tile that stood still beside a moving edge left single
++// pixels of that edge unblurred, and one classified uniform left single still pixels beside it
++// without the smear.
++bool MBv2SmearReaches(float2 p, float2 h)
++{
++	if (all(abs(p) < 1.5 * MBV2_TILE_SIZE))
++		return true;
++
++	return MBv2Reaches(p + h * vMBv2Half.w, h);
++}
++
+ // Dilation and classification. A neighbour's velocity is taken over only when its smear can
+ // actually sweep this tile, not unconditionally.
+ //   0 still     - the filter leaves the pixel alone
+@@ -511,14 +534,14 @@ MBv2TileOut MBv2DilatePS(vtxOut IN)
+ 			const float2 p = float2(x, y) * MBV2_TILE_SIZE;
+ 
+ 			const float len2a = dot(t.xy, t.xy);
+-			if (len2a > primaryLen2 && MBv2Reaches(p, t.xy))
++			if (len2a > primaryLen2 && MBv2SmearReaches(p, t.xy))
+ 			{
+ 				primaryLen2 = len2a;
+ 				primary = t.xy;
+ 			}
+ 
+ 			const float len2b = dot(t.zw, t.zw);
+-			if (len2b > primaryLen2 && MBv2Reaches(p, t.zw))
++			if (len2b > primaryLen2 && MBv2SmearReaches(p, t.zw))
+ 			{
+ 				primaryLen2 = len2b;
+ 				primary = t.zw;
+@@ -548,14 +571,14 @@ MBv2TileOut MBv2DilatePS(vtxOut IN)
+ 			const float2 p = float2(u, v) * MBV2_TILE_SIZE;
+ 
+ 			const float wa = MBv2SecondaryWeight(t.xy, primaryDir);
+-			if (wa > bestWeight && MBv2Reaches(p, t.xy))
++			if (wa > bestWeight && MBv2SmearReaches(p, t.xy))
+ 			{
+ 				bestWeight = wa;
+ 				secondary = t.xy;
+ 			}
+ 
+ 			const float wb = MBv2SecondaryWeight(t.zw, primaryDir);
+-			if (wb > bestWeight && MBv2Reaches(p, t.zw))
++			if (wb > bestWeight && MBv2SmearReaches(p, t.zw))
+ 			{
+ 				bestWeight = wb;
+ 				secondary = t.zw;
+@@ -563,7 +586,7 @@ MBv2TileOut MBv2DilatePS(vtxOut IN)
+ 
+ 			// The samples of this tile land in every tile its own smear reaches. All of those
+ 			// have to move as one for the depth-free average to be right.
+-			if (MBv2Reaches(p, primary))
++			if (MBv2SmearReaches(p, primary))
+ 			{
+ 				const float2 mean = MBv2_Tex1.Load(int3(tc, 0)).xy;
+ 				const float2 dm = mean - t.xy;
+@@ -630,12 +653,16 @@ float3 MBv2SampleColor(float2 pix)
+ // The depth tolerance is a share of the depth, not a fixed half metre, and equal depth counts
+ // as background. A foreground sample carries the opacity of its own smear, 1 / its length, so
+ // a fast and a slow object next to each other each deposit the right amount.
+-float2 MBv2SampleWeights(float4 center, float lenC, float4 s, float2 dir, float r)
++//
++// lc is the centre's velocity along dir and r the sample's place on the line, both signed: the
++// smear of a sample is r_MotionBlurTrail of its half extent away from the sample itself.
++float2 MBv2SampleWeights(float4 center, float lc, float4 s, float2 dir, float r)
+ {
+-	const float lenS = abs(dot(s.xy, dir));
++	const float ls = dot(s.xy, dir);
++	const float lenS = abs(ls);
+ 	const float fg = saturate((center.z - s.z) / (0.05 * center.z + 0.01));
+-	const float cover = saturate(lenS - r + 1.0);
+-	const float spread = saturate(lenC - r + 1.0);
++	const float cover = saturate(lenS - abs(r + vMBv2Half.w * ls) + 1.0);
++	const float spread = saturate(abs(lc) - abs(r + vMBv2Half.w * lc) + 1.0);
+ 	return float2(fg * cover / (1.0 + 2.0 * lenS), (1.0 - fg) * spread);
+ }
+ 
+@@ -662,10 +689,17 @@ void MBv2Gather(float2 pix, float2 h, float dither, float4 center, float3 center
+ {
+ 	const float len = length(h);
+ 	const float2 dir = MBv2SampleDir(h, center.xy);
+-	const float lenC = abs(dot(center.xy, dir));
++	const float lc = dot(center.xy, dir);
+ 	const int pairs = (int)vMBv2Params.w;
+ 	const float stepPx = len / (float)pairs;
+ 
++	// What can smear over this pixel lies where the smear came from, seen the other way round
++	const float mid = -vMBv2Half.w * len;
++
++	// A pixel that moves against this direction is blurred by the samples on the other side,
++	// which belong to the pass of that direction
++	const float lenC = abs(lc) * ((lc < 0.0) ? 1.0 - vMBv2Half.w : 1.0);
++
+ 	float4 fg = 0;
+ 	float4 bg = float4(centerColor, 1.0);
+ 
+@@ -673,15 +707,16 @@ void MBv2Gather(float2 pix, float2 h, float dither, float4 center, float3 center
+ 	for (int i = 0; i < pairs; ++i)
+ 	{
+ 		const float r = ((float)i + 0.5 + dither) * stepPx;
+-		const float2 o = dir * r;
++		const float r0 = mid + r;
++		const float r1 = mid - r;
+ 
+-		const float4 s0 = MBv2LoadVelDepth(pix + o);
+-		const float4 s1 = MBv2LoadVelDepth(pix - o);
+-		const float3 c0 = MBv2SampleColor(pix + o);
+-		const float3 c1 = MBv2SampleColor(pix - o);
++		const float4 s0 = MBv2LoadVelDepth(pix + dir * r0);
++		const float4 s1 = MBv2LoadVelDepth(pix + dir * r1);
++		const float3 c0 = MBv2SampleColor(pix + dir * r0);
++		const float3 c1 = MBv2SampleColor(pix + dir * r1);
+ 
+-		const float2 w0 = MBv2SampleWeights(center, lenC, s0, dir, r);
+-		const float2 w1 = MBv2SampleWeights(center, lenC, s1, dir, r);
++		const float2 w0 = MBv2SampleWeights(center, lc, s0, dir, r0);
++		const float2 w1 = MBv2SampleWeights(center, lc, s1, dir, r1);
+ 
+ 		// Each sample stands for stepPx pixels of the line
+ 		fg += float4(c0, 1.0) * (w0.x * stepPx) + float4(c1, 1.0) * (w1.x * stepPx);
+@@ -746,13 +781,14 @@ MBv2Layers MBv2Resolve(float2 pix, int cls, float4 tile)
+ 		// Everything the samples touch moves like this pixel: its own velocity is the exact one
+ 		const int pairs = (int)vMBv2Params.w;
+ 		const float2 stepVec = center.xy / (float)pairs;
++		const float2 mid = pix - center.xy * vMBv2Half.w;
+ 
+ 		float3 acc = centerColor;
+ 		[loop]
+ 		for (int i = 0; i < pairs; ++i)
+ 		{
+ 			const float2 o = stepVec * ((float)i + 0.5 + dither);
+-			acc += MBv2SampleColor(pix + o) + MBv2SampleColor(pix - o);
++			acc += MBv2SampleColor(mid + o) + MBv2SampleColor(mid - o);
+ 		}
+ 		L.bg = acc / (float)(2 * pairs + 1);
+ 		L.amount = saturate(center.w / vMBv2Half.z);
+-- 
+2.47.1.windows.1
+

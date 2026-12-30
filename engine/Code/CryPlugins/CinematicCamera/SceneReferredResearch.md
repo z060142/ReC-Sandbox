@@ -2001,7 +2001,10 @@ with `m_vProjMatrixSubPixoffset = Vec2(0,0)` (`:111`) unless that mask matches (
 shipped configuration TAA is a pure reprojection blur with no sub-pixel sampling — it cannot
 resolve a sub-pixel highlight at all, only smear it.
 
-**And in the editor there is no temporal pass at all.** `PostAA.cpp:556-560`:
+**And in the editor the mode comes from a different cvar.** (Corrected 2026-12: this section
+used to say the editor has no temporal pass at all. That describes the default of
+`r_AntialiasingModeEditor` only; the cvar is not limited to 0/1 and the editor is routinely run
+with SMAA 2TX or TSAA.) `PostAA.cpp:556-560`:
 
 ```cpp
 // TODO: Support temporal AA in the editor
@@ -2010,9 +2013,21 @@ if (aaMode && gcpRendD3D->IsEditorMode())
     aaMode = 1U << (eAT_SMAA_1X * CRenderer::CV_r_AntialiasingModeEditor);
 ```
 
-with `r_AntialiasingModeEditor` default **1** (`Common/RendererCVars.cpp:1513-1515`) and
-`eAT_SMAA_1X == 1` (`Common/Renderer.h:23`), so the editor forces `eAT_SMAA_1X_MASK` — purely
-spatial SMAA. `CalculateJitterOffsets` applies the same override (`PostAA.cpp:116-117`). Any
+with `eAT_SMAA_1X == 1` (`Common/Renderer.h:23`), so the line is `1 << r_AntialiasingModeEditor`
+and `CalculateJitterOffsets` applies the same override (`PostAA.cpp:116-117`):
+
+| `r_AntialiasingModeEditor` | Editor mode | Projection jitter | History |
+| --- | --- | --- | --- |
+| 0 | none | no | no |
+| 1 (default, `Common/RendererCVars.cpp`) | SMAA 1X | no | no |
+| 2 | SMAA 1TX | no | yes |
+| 3 | SMAA 2TX | yes | yes |
+| 4 | TSAA | yes | yes |
+
+`IsEditorMode()` is `gEnv->IsEditor()`, so all of Sandbox, Ctrl+G game mode included, reads this
+cvar; the launcher reads `r_AntialiasingMode`. The history format and the mip bias follow
+`r_AntialiasingMode` alone, so TSAA in the editor needs both cvars at 4. At the default the
+editor is purely spatial SMAA, and only then does the following hold: any
 flicker behaviour observed in the editor viewport is therefore *not* the shipped game-mode
 behaviour, and vice versa.
 
@@ -2187,6 +2202,7 @@ rather than going through `GetHDRFormat`), or anything in SVOGI.
 13. **Whether `PS_HDR_RANGE_ADAPT_MAX`** (`FXConstantDefs.cfi:106`, currently 1.0) is a safe
     shader-side lever for the ~20 forward/transparent sites it already reaches. It is plumbed but
     has never been exercised at a non-unity value in this tree, so its correctness is untested.
-14. **Whether the editor's forced `eAT_SMAA_1X`** (`PostAA.cpp:559-560`,
-    `// TODO: Support temporal AA in the editor`) matters for ccam work, which is largely
-    editor-driven: any temporal behaviour tuned in the viewport will differ in game mode.
+14. **Whether the editor's AA mode** (`PostAA.cpp:559-560`, taken from
+    `r_AntialiasingModeEditor`: SMAA 1X at the default 1, SMAA 2TX at 3, TSAA at 4) matters for
+    ccam work, which is largely editor-driven: temporal behaviour tuned in the viewport matches
+    game mode only when both AA cvars name the same mode.

@@ -1,0 +1,361 @@
+From 5d208a00b0fd9bf9fe098139d9a225ceeb658d3a Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Wed, 30 Dec 2026 22:07:40 +0800
+Subject: [PATCH 320/329] feat: motion blur v2 averages the frames of a shutter
+ time longer than a frame
+
+One straight trail per frame cannot follow a curved move: over a shutter
+time of several frames it swung around like a rod, covered places nothing
+had passed through and smeared a wide band along the screen edges.
+r_MotionBlurAccumulate (default 1) blurs every frame over its own time
+step and averages the frames of the shutter time, kept in eight slots.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../RenderDll/Common/RendererCVars.cpp        |   8 ++
+ .../RenderDll/Common/RendererCVars.h          |   1 +
+ .../GraphicsPipeline/MotionBlur.cpp           | 135 +++++++++++++++++-
+ .../XRenderD3D9/GraphicsPipeline/MotionBlur.h |  18 ++-
+ .../CinematicCamera/docs/ConsoleReference.md  |  23 +++
+ Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx |  54 +++++++
+ 6 files changed, 237 insertions(+), 2 deletions(-)
+
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+index 2af4e6da..520a577d 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+@@ -341,6 +341,7 @@ int CRendererCVars::CV_r_MotionBlurDebug;
+ int CRendererCVars::CV_r_MotionBlurPostFilter;
+ int CRendererCVars::CV_r_MotionBlurHalfRes;
+ int CRendererCVars::CV_r_MotionBlurCameraPath;
++int CRendererCVars::CV_r_MotionBlurAccumulate;
+ int CRendererCVars::CV_r_MotionBlurGBufferVelocity;
+ float CRendererCVars::CV_r_MotionBlurThreshold;
+ int CRendererCVars::CV_r_MaxFrameLatency;
+@@ -1763,6 +1764,13 @@ void CRendererCVars::InitCVars()
+ 	               "0 - centred on where the object is now, half of it ahead of the object\n"
+ 	               "Default: 1");
+ 
++	REGISTER_CVAR3("r_MotionBlurAccumulate", CV_r_MotionBlurAccumulate, 1, VF_NULL,
++	               "What r_MotionBlurMethod 1 does when the shutter is open longer than a frame.\n"
++	               "1 - every frame is blurred over its own time step and the frames of the shutter time are\n"
++	               "    averaged: the trail follows the path that was really taken, curved or not\n"
++	               "0 - one straight trail per frame (see r_MotionBlurCameraPath)\n"
++	               "Default: 1");
++
+ 	REGISTER_CVAR3("r_MotionBlurCameraPath", CV_r_MotionBlurCameraPath, 1, VF_NULL,
+ 	               "How r_MotionBlurMethod 1 gets the length of a trail when the shutter is open longer than a frame.\n"
+ 	               "1 - the camera's share is what the camera really moved while the shutter was open, from its\n"
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.h b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+index 3a8906ca..2115b156 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.h
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+@@ -107,6 +107,7 @@ public:
+ 	static int   CV_r_MotionBlurPostFilter;
+ 	static int   CV_r_MotionBlurHalfRes;
+ 	static int   CV_r_MotionBlurCameraPath;
++	static int   CV_r_MotionBlurAccumulate;
+ 	static int   CV_r_MotionBlurGBufferVelocity;
+ 	static float CV_r_MotionBlurThreshold;
+ 	static int   CV_r_MaxFrameLatency;
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index 91839c4c..03c71dba 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -154,8 +154,31 @@ void CMotionBlurStage::Execute()
+ 		Matrix44A mViewProjShutter = shutterView * GetUtils().m_pProj * GetUtils().m_pScaleBias;
+ 		m_v2ViewProjShutter = mViewProjShutter;
+ 		m_v2PackParams = Vec4(cameraScale, bCameraPath ? 1.0f : 0.0f, 0, 0);
++		m_v2MotionScale = ComputeMotionScale();
++
++		// Shutter open longer than a frame: each frame is blurred over its own step only, and
++		// the frames of the shutter time are averaged afterwards.
++		float subFrameScale = 1.0f;
++		const bool bAccumulate = CRenderer::CV_r_MotionBlurAccumulate != 0 && m_v2MotionScale > 1.0f &&
++		                         !CSceneReferredExport::Get().GetSubFrameMotionScale(subFrameScale) &&
++		                         PrepareV2AccumResources(m_graphicsPipelineResources.m_pTexHDRTarget->GetWidth(), m_graphicsPipelineResources.m_pTexHDRTarget->GetHeight());
++		const float accumFrames = m_v2MotionScale;
++		if (bAccumulate)
++		{
++			m_v2ViewProjShutter = viewInfo[0].prevCameraMatrix * GetUtils().m_pProj * GetUtils().m_pScaleBias;
++			m_v2PackParams = Vec4(1, 0, 0, 0);
++			m_v2MotionScale = 1.0f;
++		}
+ 
+ 		ExecuteV2(mViewProjPrev, bCopyHDRTarget, vpWidth, vpHeight, bHalfRes);
++
++		if (bAccumulate)
++		{
++			const Matrix44A& c = viewInfo[0].viewMatrix;
++			const Matrix44A& p = viewInfo[0].prevCameraMatrix;
++			const bool bCut = c.m02 * p.m02 + c.m12 * p.m12 + c.m22 * p.m22 < 0.866f;
++			ExecuteV2Accumulate(accumFrames, bCut);
++		}
+ 		return;
+ 	}
+ 
+@@ -396,6 +419,116 @@ bool CMotionBlurStage::PrepareV2HalfResources(int width, int height)
+ 	return bOk;
+ }
+ 
++bool CMotionBlurStage::PrepareV2AccumResources(int width, int height)
++{
++	const std::string& id = m_graphicsPipeline.GetUniqueIdentifierName();
++
++	const int generation = m_v2AccumGeneration;
++	bool bOk = true;
++	for (int i = 0; i < eV2AccumSlots; ++i)
++	{
++		char name[32];
++		cry_sprintf(name, "$MBAccum%d", i);
++		bOk &= PrepareMBv2Target(m_pTexV2Accum[i], name + id, width, height, eTF_R16G16B16A16F, m_v2AccumGeneration);
++	}
++
++	// The resolve reads every slot, also those with no weight
++	if (bOk && generation != m_v2AccumGeneration)
++	{
++		for (int i = 0; i < eV2AccumSlots; ++i)
++		{
++			CClearSurfacePass::Execute(m_pTexV2Accum[i], Clr_Transparent);
++			m_v2AccumCount[i] = 0.0f;
++		}
++		m_v2AccumFrame = -1;
++	}
++
++	return bOk;
++}
++
++// The HDR target holds this frame, blurred over its own time step. It joins the slot that is
++// being filled, and the target becomes the average of the last `frames` frames.
++void CMotionBlurStage::ExecuteV2Accumulate(float frames, bool bCut)
++{
++	PROFILE_LABEL_SCOPE("MB2 ACCUMULATE");
++
++	CShader* pShader = CShaderMan::s_shPostMotionBlur;
++	CTexture* pTarget = m_graphicsPipelineResources.m_pTexHDRTarget;
++
++	const int frameId = (int)RenderView()->GetFrameId();
++	if (bCut || m_v2AccumFrame < 0 || frameId - m_v2AccumFrame != 1)
++	{
++		for (int i = 0; i < eV2AccumSlots; ++i)
++			m_v2AccumCount[i] = 0.0f;
++	}
++	m_v2AccumFrame = frameId;
++
++	// Seven full slots and the one being filled reach over the shutter time
++	const float perSlot = max(ceilf(frames / (float)(eV2AccumSlots - 1)), 1.0f);
++	if (m_v2AccumCount[m_v2AccumSlot] >= perSlot)
++	{
++		m_v2AccumSlot = (m_v2AccumSlot + 1) % eV2AccumSlots;
++		m_v2AccumCount[m_v2AccumSlot] = 0.0f;
++	}
++	m_v2AccumCount[m_v2AccumSlot] += 1.0f;
++
++	static CCryNameR accumName("vMBv2Accum");
++
++	{
++		if (m_passV2AccumAdd.IsDirty(m_v2AccumGeneration, m_v2AccumSlot, pTarget->GetTextureID()))
++		{
++			static CCryNameTSCRC techAdd("MotionBlurV2AccumAdd");
++			m_passV2AccumAdd.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2AccumAdd.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2AccumAdd.SetTechnique(pShader, techAdd, 0);
++			m_passV2AccumAdd.SetRenderTarget(0, m_pTexV2Accum[m_v2AccumSlot]);
++			m_passV2AccumAdd.SetState(GS_NODEPTHTEST | GS_BLSRC_SRCALPHA | GS_BLDST_ONEMINUSSRCALPHA);
++			m_passV2AccumAdd.SetTextureSamplerPair(0, pTarget, EDefaultSamplerStates::PointClamp);
++		}
++
++		// The slot stays the mean of its frames
++		Vec4 params[2] = { Vec4(1.0f / m_v2AccumCount[m_v2AccumSlot], 0, 0, 0), Vec4(0, 0, 0, 0) };
++		m_passV2AccumAdd.BeginConstantUpdate();
++		m_passV2AccumAdd.SetConstantArray(accumName, params, 2, eHWSC_Pixel);
++		m_passV2AccumAdd.Execute();
++	}
++
++	// From the newest slot back until the shutter time is used up
++	float weights[eV2AccumSlots] = {};
++	float remaining = frames;
++	float sum = 0.0f;
++	for (int i = 0; i < eV2AccumSlots && remaining > 0.0f; ++i)
++	{
++		const int slot = (m_v2AccumSlot + eV2AccumSlots - i) % eV2AccumSlots;
++		const float w = min(m_v2AccumCount[slot], remaining);
++		weights[slot] = w;
++		remaining -= w;
++		sum += w;
++	}
++
++	{
++		if (m_passV2AccumResolve.IsDirty(m_v2AccumGeneration, pTarget->GetTextureID()))
++		{
++			static CCryNameTSCRC techResolve("MotionBlurV2AccumResolve");
++			m_passV2AccumResolve.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2AccumResolve.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2AccumResolve.SetTechnique(pShader, techResolve, 0);
++			m_passV2AccumResolve.SetRenderTarget(0, pTarget);
++			m_passV2AccumResolve.SetState(GS_NODEPTHTEST);
++			m_passV2AccumResolve.SetTextureSamplerPair(0, m_pTexV2Accum[0], EDefaultSamplerStates::PointClamp);
++			for (int i = 1; i < eV2AccumSlots; ++i)
++				m_passV2AccumResolve.SetTexture(i, m_pTexV2Accum[i]);
++		}
++
++		Vec4 params[2];
++		params[0] = Vec4(weights[0], weights[1], weights[2], weights[3]) / sum;
++		params[1] = Vec4(weights[4], weights[5], weights[6], weights[7]) / sum;
++		m_passV2AccumResolve.BeginConstantUpdate();
++		m_passV2AccumResolve.SetConstantArray(accumName, params, 2, eHWSC_Pixel);
++		m_passV2AccumResolve.Execute();
++	}
++}
++
+ // Pack (velocity in pixels + depth) -> 8 px level -> 32 px tiles with a second direction ->
+ // dilation and classification -> filter. Still tiles are discarded by the filter, uniform ones
+ // take a plain average; only the rest pays for the depth-aware filter.
+@@ -437,7 +570,7 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 	else if (debugMode / 10 == 4)
+ 		testPattern = Vec4(maxHalfPx, 0, 10.0f, 3);
+ 
+-	const Vec4 mbParams(ComputeMotionScale(), maxHalfPx, debugView, samplePairs);
++	const Vec4 mbParams(m_v2MotionScale, maxHalfPx, debugView, samplePairs);
+ 	const Vec4 screenParams((float)width, (float)height, 1.0f / (float)width, 1.0f / (float)height);
+ 
+ 	static CCryNameR paramsName("vMBv2Params");
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+index 80722e1a..ed83d1c7 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+@@ -29,7 +29,9 @@ public:
+ 		, m_passV2HalfDown(&graphicsPipeline)
+ 		, m_passV2HalfFilter(&graphicsPipeline)
+ 		, m_passV2HalfPostFilter(&graphicsPipeline)
+-		, m_passV2Upsample(&graphicsPipeline) {}
++		, m_passV2Upsample(&graphicsPipeline)
++		, m_passV2AccumAdd(&graphicsPipeline)
++		, m_passV2AccumResolve(&graphicsPipeline) {}
+ 
+ 	bool IsStageActive(EShaderRenderingFlags flags) const final
+ 	{
+@@ -86,6 +88,20 @@ private:
+ 	// still has to be multiplied by
+ 	void GetV2ShutterView(const SRenderViewInfo& viewInfo, Matrix44A& shutterView, float& cameraScale, bool& bCameraPath);
+ 
++	// r_MotionBlurAccumulate: the blurred frames of the shutter time, averaged. A slot holds the
++	// mean of a few frames in a row, so that eight of them cover any shutter time.
++	enum { eV2AccumSlots = 8 };
++	bool  PrepareV2AccumResources(int width, int height);
++	void  ExecuteV2Accumulate(float frames, bool bCut);
++	CFullscreenPass      m_passV2AccumAdd;
++	CFullscreenPass      m_passV2AccumResolve;
++	_smart_ptr<CTexture> m_pTexV2Accum[eV2AccumSlots];
++	float                m_v2AccumCount[eV2AccumSlots] = {};  // frames in each slot
++	int                  m_v2AccumSlot = 0;                   // the one being filled
++	int                  m_v2AccumFrame = -1;                 // frame of the last call
++	int                  m_v2AccumGeneration = 0;
++	float                m_v2MotionScale = 1.0f;              // what the pack pass stretches a frame's movement by
++
+ 	// r_MotionBlurHalfRes: tiles with a long trail are filtered at half resolution, as two layers
+ 	// (what smears over the pixel, and the pixel's own layer), and put back over the full
+ 	// resolution picture.
+diff --git a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+index 7894dd54..b4541a50 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
++++ b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+@@ -679,6 +679,29 @@ does not apply to it. `r_MotionBlurQuality` 0 / 1 / 2 takes 6 / 8 / 12 sample pa
+ Only mixes pixels that are both blurred; a sharp pixel next to a smear is left as it is. Set to 0
+ to see the raw sample pattern.
+ 
++### r_MotionBlurAccumulate
++
++| | |
++| --- | --- |
++| Default | 1 |
++| Purpose | What the v2 filter does when the shutter is open longer than a frame. |
++
++A single frame can only draw a straight trail. Over a shutter time of several frames the camera
++or an object may follow a curve, and a straight trail from where it started to where it is now
++then swings around like a rod and covers places nothing passed through. With 1 every frame is
++blurred over its own time step only, and the frames of the shutter time are averaged: the trail
++is the path that was really taken. At a shutter time of a frame or less nothing changes and
++nothing is spent.
++
++The frames are kept in eight textures of the size of the HDR target (16 bit float, about
++130 MB at 1080p), created the first time they are needed. When the shutter time is longer than
++seven frames a texture holds the mean of several frames in a row. The history starts again when
++the view turns by more than 30 degrees in one frame. An EXR capture that averages sub-frames
++does not use it.
++
++With 0 the stage draws one straight trail per frame; `r_MotionBlurCameraPath` then decides how
++long it is.
++
+ ### r_MotionBlurCameraPath
+ 
+ | | |
+diff --git a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+index cf391333..b838b268 100644
+--- a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+@@ -945,6 +945,60 @@ technique MotionBlurV2PostFilter
+   }
+ }
+ 
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Shutter open longer than a frame (r_MotionBlurAccumulate): the frames of the shutter time,
++// each blurred over its own time step, are averaged. Eight slots hold them.
++
++float4 vMBv2Accum[2]; // add: [0].x = share of the new frame in its slot. Resolve: the weights of the eight slots
++
++Texture2D<float4> MBv2A_Slot0 : register(t0);
++Texture2D<float4> MBv2A_Slot1 : register(t1);
++Texture2D<float4> MBv2A_Slot2 : register(t2);
++Texture2D<float4> MBv2A_Slot3 : register(t3);
++Texture2D<float4> MBv2A_Slot4 : register(t4);
++Texture2D<float4> MBv2A_Slot5 : register(t5);
++Texture2D<float4> MBv2A_Slot6 : register(t6);
++Texture2D<float4> MBv2A_Slot7 : register(t7);
++
++float4 MBv2AccumAddPS(vtxOut IN) : SV_Target0
++{
++	return float4(MBv2A_Slot0.Load(int3(IN.WPos.xy, 0)).rgb, vMBv2Accum[0].x);
++}
++
++float4 MBv2AccumResolvePS(vtxOut IN) : SV_Target0
++{
++	const int3 p = int3(IN.WPos.xy, 0);
++	float3 c = MBv2A_Slot0.Load(p).rgb * vMBv2Accum[0].x;
++	c += MBv2A_Slot1.Load(p).rgb * vMBv2Accum[0].y;
++	c += MBv2A_Slot2.Load(p).rgb * vMBv2Accum[0].z;
++	c += MBv2A_Slot3.Load(p).rgb * vMBv2Accum[0].w;
++	c += MBv2A_Slot4.Load(p).rgb * vMBv2Accum[1].x;
++	c += MBv2A_Slot5.Load(p).rgb * vMBv2Accum[1].y;
++	c += MBv2A_Slot6.Load(p).rgb * vMBv2Accum[1].z;
++	c += MBv2A_Slot7.Load(p).rgb * vMBv2Accum[1].w;
++	return float4(c, 1.0);
++}
++
++technique MotionBlurV2AccumAdd
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2AccumAddPS();
++    CullMode = None;
++  }
++}
++
++technique MotionBlurV2AccumResolve
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2AccumResolvePS();
++    CullMode = None;
++  }
++}
++
+ /////////////////////////////////////////////////////////////////////////////////////////////////
+ // Half resolution path (r_MotionBlurHalfRes)
+ //
+-- 
+2.47.1.windows.1
+

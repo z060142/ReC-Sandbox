@@ -1,0 +1,1278 @@
+// Copyright 2009-2021 Crytek GmbH / Crytek Group. All rights reserved.
+
+#include "Common.cfi"
+#include "ShadeLib.cfi"
+#include "PostEffectsLib.cfi"
+
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "NoPreview;"
+           "LocalConstants;"
+           "ShaderDrawType = Custom;"
+           "ShaderType = PostProcess;"
+>; 
+
+/// Constants ////////////////////////////
+
+float4x4 mViewProjPrev; 
+float4 vMotionBlurParams;
+float4 vDirectionalBlur;
+float4 vRadBlurParam;
+
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Motion Blur
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+Texture2D<float4> MoBlur_Targ              : register(t0); 
+Texture2D<float4> MoBlur_Vel               : register(t1);
+Texture2D<float4> MoBlur_VelTiles          : register(t2); 
+
+SamplerState MoBlur_TargSampler            : register(s0); //linearClamp
+SamplerState MoBlur_VelSampler             : register(s1); //pointClamp
+
+float2 UnpackLengthAndDepth( float2 packedLenDepth )
+{
+	packedLenDepth.x = (packedLenDepth.x * packedLenDepth.x) / 32.0f;
+	packedLenDepth.y = packedLenDepth.y * 255.0f;
+	return packedLenDepth;
+}
+
+float MBSampleWeight( float centerDepth, float sampleDepth, float centerVelLen, float sampleVelLen, float sampleIndex, float lenToSampleIndex )
+{
+	const float2 depthCompare = saturate( 0.5f + float2(1, -1) * (sampleDepth - centerDepth) );
+	const float2 spreadCompare = saturate( 1 + lenToSampleIndex * float2(centerVelLen, sampleVelLen) - sampleIndex );
+	return dot( depthCompare.xy, spreadCompare.xy );
+}
+
+float3 NRand3( float2 seed )
+{
+	return frac(sin(dot(seed.xy, float2(34.483, 89.637))) * float3(29156.4765, 38273.5639, 47843.7546));
+}
+
+float4 MotionBlurPS(vtxOut IN) : SV_Target0 
+{
+#if %_RT_SAMPLE2
+  const int numSamples = 24; // High spec
+#elif %_RT_SAMPLE1
+  const int numSamples = 14; // Medium
+#else
+  const int numSamples = 6;  // Low
+#endif
+ 
+	const float weightStep = 1.0 / ((float)numSamples);
+
+	const int2 pixQuadIdx = fmod(IN.WPos.xy, 2);
+	float samplingDither = (-0.25 + 2.0 * 0.25 * pixQuadIdx.x) * (-1.0 + 2.0 * pixQuadIdx.y);
+	
+	// Randomize lookup into max velocity to reduce visibility of tiles with opposing directions
+	float2 tileBorderDist = abs(frac(IN.WPos.xy * vMotionBlurParams.xy) - 0.5) * 2;
+	tileBorderDist *= (samplingDither < 0) ? float2(1, 0) : float2(0, 1);  // Don't randomize in diagonal direction
+	float rndValue = NRand3(IN.baseTC.xy).x - 0.5;
+	float2 tileOffset = tileBorderDist * rndValue;
+	
+	float2 screenTC = MapViewportToRaster(IN.baseTC.xy);
+
+	float3 maxVel = GetTexture2DLod(MoBlur_VelTiles, MoBlur_VelSampler, float4(screenTC.xy + tileOffset * vMotionBlurParams.xy, 0, 0));
+	maxVel.xy = DecodeMotionVector(maxVel.xy);
+	const float2 blurStep = maxVel.xy * weightStep;
+ 
+ 	const float2 centerLenDepth = UnpackLengthAndDepth(GetTexture2DLod(MoBlur_Vel, MoBlur_VelSampler, float4(screenTC.xy, 0, 0)).zw);
+	const float4 sampleCenter = GetTexture2DLod(MoBlur_Targ, MoBlur_TargSampler, float4(screenTC.xy, 0, 0));
+	
+	// Early out when no motion (disabled to have more predictable costs)
+	//if (length(maxVel.xy) < 0.0001f) return float4(sampleCenter.rgb, 1.0f);
+
+	float4 acc = float4(0, 0, 0, 0);
+	
+	[unroll]
+	for (int s = 0; s < numSamples/2; ++s)
+	{
+		const float curStep = (s + samplingDither);
+		float2 tc0 = IN.baseTC.xy + blurStep * curStep;
+		float2 tc1 = IN.baseTC.xy - blurStep * curStep;
+
+		tc0 = MapViewportToRaster(tc0);
+		tc1 = MapViewportToRaster(tc1);
+	
+		float2 lenDepth0 = UnpackLengthAndDepth(GetTexture2DLod(MoBlur_Vel, MoBlur_VelSampler, float4(tc0.xy, 0, 0)).zw);
+		float2 lenDepth1 = UnpackLengthAndDepth(GetTexture2DLod(MoBlur_Vel, MoBlur_VelSampler, float4(tc1.xy, 0, 0)).zw);
+
+		float weight0 = MBSampleWeight(centerLenDepth.y, lenDepth0.y, centerLenDepth.x, lenDepth0.x, s, 1.0 / length(blurStep));
+		float weight1 = MBSampleWeight(centerLenDepth.y, lenDepth1.y, centerLenDepth.x, lenDepth1.x, s, 1.0 / length(blurStep));
+		
+		const bool2 mirror = bool2(lenDepth0.y > lenDepth1.y, lenDepth1.x > lenDepth0.x);
+ 		weight0 = all(mirror) ? weight1 : weight0;
+ 		weight1 = any(mirror) ? weight1 : weight0;
+
+		acc += float4(GetTexture2DLod(MoBlur_Targ, MoBlur_TargSampler, float4(tc0.xy, 0, 0)).rgb, 1.0f) * weight0;
+		acc += float4(GetTexture2DLod(MoBlur_Targ, MoBlur_TargSampler, float4(tc1.xy, 0, 0)).rgb, 1.0f) * weight1;
+	}
+	acc.rgba *= weightStep;
+	
+	return acc;
+}
+
+technique MotionBlur
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS() PostMotionBlurVS;
+    GeometryShader = $AutoGS_MultiRes();
+    PixelShader = MotionBlurPS() PostMotionBlurPS;
+    CullMode = None;        
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Velocity buffers pre-processing techniques
+
+Texture2D<float4> PkVel_LinDepth           : register(t0); 
+Texture2D<float4> PkVel_VelObj             : register(t1); 
+
+// This sampler is used by the preceding textures, this pattern is repeated
+SamplerState PkVel_Sampler                 : register(s0); //pointClamp
+
+pixout PackVelocitiesPS(vtxOutWPOS IN) 
+{	
+	pixout OUT = (pixout) 0;
+	const float fDepth = GetLinearDepth(PkVel_LinDepth, IN.baseTC.xy).x;
+	const float3 vPosWS = WorldViewPos.xyz + IN.CamVec.xyz * fDepth; 
+
+	float3 vPrevPos = mViewProjPrev[0].xyw * vPosWS.x + (mViewProjPrev[1].xyw * vPosWS.y + (mViewProjPrev[2].xyw * vPosWS.z + mViewProjPrev[3].xyw)); // <=> mul(float4(vPosWS, 1.0), mViewProjPrev).xyw;
+	vPrevPos.xy /= vPrevPos.z;	// Previous pixel screen space position
+
+	float2 vCurrPos = IN.baseTC.xy;
+	
+	const float4 vVelocityObjs = GetTexture2D(PkVel_VelObj, PkVel_Sampler, IN.baseTC.xy);
+	vCurrPos.xy = (vVelocityObjs.x == 0) ? vCurrPos.xy : 0;
+	vPrevPos.xy = (vVelocityObjs.x == 0) ? vPrevPos.xy : DecodeMotionVector(vVelocityObjs); 
+	
+	float2 vVelocity = (vPrevPos - vCurrPos) * vMotionBlurParams.x;
+	
+	// Limit velocity
+	const float MaxVelocityLen = (vVelocityObjs.x == 0) ? vMotionBlurParams.z : vMotionBlurParams.y;
+	const float invLen = rsqrt(dot(vVelocity.xy, vVelocity.xy) + 1e-6f);
+	vVelocity *= saturate(MaxVelocityLen * invLen);
+	
+	// Apply radial blur
+	float2 vBlur = 0;
+#if %_RT_SAMPLE0  
+	vBlur = vRadBlurParam.xy - IN.baseTC.xy * vDirectionalBlur.zw;
+	vBlur = vBlur * saturate(vRadBlurParam.w - length(vBlur) * vRadBlurParam.z) + vDirectionalBlur.xy; 
+#endif
+	vVelocity += vBlur;
+	
+	OUT.Color.xy = EncodeMotionVector(vVelocity);
+	OUT.Color.z = sqrt(length(vVelocity.xy) * 32.0f);
+	OUT.Color.w = fDepth * PS_NearFarClipDist.y / 255.0f;
+	
+	return OUT; 
+}
+
+technique PackVelocities
+{
+  pass p0
+  {
+    VertexShader = BaseWPOSVS() HDRPostProcessVS;    
+    PixelShader = PackVelocitiesPS() HDRPostProcessPS;
+    CullMode = None;        
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+Texture2D<float4> MB_Tex0 : register(t0);
+
+float4 VelocityTileGenPS(vtxOut IN) : SV_Target0
+{
+	float2 pixelCoords = IN.baseTC.xy * vMotionBlurParams.xy;
+	float2 dir = vMotionBlurParams.w == 0 ? float2(1, 0) : float2(0, 1);
+	float3 maxVel = MB_Tex0.Load(int3(pixelCoords, 0));
+	
+	for (float i = 0; i < vMotionBlurParams.z; i += 1.0f)
+	{
+		float3 vel = MB_Tex0.Load(int3(pixelCoords + i * dir, 0));
+		if (vel.b > maxVel.b) maxVel = vel;
+	}
+	
+	return float4(maxVel, 0);
+}
+
+technique VelocityTileGen
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = VelocityTileGenPS();
+    CullMode = None;        
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+Texture2D<float4> VTileN_VelTile             : register(t0); 
+SamplerState VTileN_Sampler                  : register(s0); //pointClamp
+
+
+float4 VelocityTileNeighborhoodPS(vtxOut IN) : SV_Target0
+{
+	float3 maxVel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2(0, 0) * vMotionBlurParams.xy).xyz;
+	float3 vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2( 0, -1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2(-1,  0) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2( 1,  0) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2( 0,  1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b) maxVel = vel;
+	
+	// For diagonal tiles, check if the maximum velocity affects the center tile
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2(-1, -1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b && dot(DecodeMotionVector(vel.xy).xy, -float2(-1, -1)) > 0) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2( 1, -1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b && dot(DecodeMotionVector(vel.xy).xy, -float2( 1, -1)) > 0) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2(-1,  1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b && dot(DecodeMotionVector(vel.xy).xy, -float2(-1,  1)) > 0) maxVel = vel;
+	vel = GetTexture2D(VTileN_VelTile, VTileN_Sampler, IN.baseTC.xy + float2( 1,  1) * vMotionBlurParams.xy).xyz;
+	if (vel.b > maxVel.b && dot(DecodeMotionVector(vel.xy).xy, -float2( 1,  1)) > 0) maxVel = vel;
+	
+	return float4(maxVel, 0);
+}
+
+technique VelocityTileNeighborhood
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = VelocityTileNeighborhoodPS();
+    CullMode = None;        
+  }
+}
+
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Motion blur v2 (r_MotionBlurMethod 1)
+//
+// Every length is in pixels of the render target, never in UV, so both axes agree. A velocity
+// is stored as the HALF extent h of the smear, pointing to where the pixel came from. With the
+// trail t (vMBv2Half.w, 1 as the stage sets it) a pixel at p covers p + (t - 1) h .. p + (t + 1) h during the
+// exposure: around itself with 0, from itself back along its path with 1.
+// All sampling patterns are fixed in time: an animated pattern is noise that
+// the engine's temporal AA modes do not average away when the camera rests (see the note in
+// ScreenSpaceObscurance.cpp).
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#define MBV2_TILE_SIZE    32.0
+#define MBV2_TILE_JITTER  16.0
+
+float4 vMBv2Params;  // x: motion scale, y: longest half extent (px), z: debug view, w: sample pairs per direction
+float4 vMBv2Screen;  // xy: size of the full resolution target (px), zw: 1 / size
+float4 vMBv2Tile;    // xy: last valid texel of the tile input of the pass, z: dilate radius (tiles);
+                     // in the filter z: 1 = a post filter follows, alpha carries the blur amount
+float4 vMBv2Test;    // synthetic velocities, w: 0 off, 1 pan xy + roll z (px per px from the centre),
+                     // 2 pan xy nearer than z metres only, 3 pan xy farther than z metres only
+float4 vMBv2Half;    // r_MotionBlurHalfRes. x: 0 off, 1 a full resolution pass beside the half resolution
+                     // path (long tiles are not its business), 2 the half resolution filter;
+                     // y: half extent (px) above which a tile is long;
+                     // z: pixels of this pass per full resolution pixel (1 or 0.5)
+                     // w: the trail t
+float4 vMBv2HalfLast; // xy: last valid texel of the half resolution targets
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Pack: xy = half extent (px), z = linear depth (m), w = length of xy
+
+Texture2D<float4> MBv2Pk_LinDepth          : register(t0);
+Texture2D<float4> MBv2Pk_VelObj            : register(t1);
+SamplerState MBv2Pk_Sampler                : register(s0); //pointClamp
+
+float4 MBv2PackPS(vtxOutWPOS IN) : SV_Target0
+{
+	const float fDepth = GetLinearDepth(MBv2Pk_LinDepth, IN.baseTC.xy);
+	const float3 vPosWS = WorldViewPos.xyz + IN.CamVec.xyz * fDepth;
+
+	float3 vPrevPos = mViewProjPrev[0].xyw * vPosWS.x + (mViewProjPrev[1].xyw * vPosWS.y + (mViewProjPrev[2].xyw * vPosWS.z + mViewProjPrev[3].xyw));
+	vPrevPos.xy /= vPrevPos.z;
+
+	float2 vCurrPos = IN.baseTC.xy;
+
+	const float4 vVelocityObjs = GetTexture2D(MBv2Pk_VelObj, MBv2Pk_Sampler, IN.baseTC.xy);
+	vCurrPos.xy = (vVelocityObjs.x == 0) ? vCurrPos.xy : 0;
+	vPrevPos.xy = (vVelocityObjs.x == 0) ? vPrevPos.xy : DecodeMotionVector(vVelocityObjs.xy);
+
+	// UV travelled while the shutter is open
+	float2 vVelocity = (vPrevPos.xy - vCurrPos.xy) * vMBv2Params.x;
+
+	// Radial and directional blur of the post effect; both parameters are zero when it is unused.
+	float2 vBlur = vRadBlurParam.xy - IN.baseTC.xy * vDirectionalBlur.zw;
+	vBlur = vBlur * saturate(vRadBlurParam.w - length(vBlur) * vRadBlurParam.z) + vDirectionalBlur.xy;
+	vVelocity += vBlur;
+
+	float2 h = vVelocity * vMBv2Screen.xy * 0.5;
+
+	if (vMBv2Test.w > 0.5)
+	{
+		if (vMBv2Test.w < 1.5)
+		{
+			const float2 d = IN.WPos.xy - vMBv2Screen.xy * 0.5;
+			h = vMBv2Test.xy + float2(-d.y, d.x) * vMBv2Test.z;
+		}
+		else
+		{
+			const bool bNear = fDepth * PS_NearFarClipDist.y < vMBv2Test.z;
+			h = ((vMBv2Test.w < 2.5) == bNear) ? vMBv2Test.xy : 0;
+		}
+	}
+
+	const float len = length(h);
+	h *= min(1.0, vMBv2Params.y / max(len, 1e-4));
+
+	return float4(h, fDepth * PS_NearFarClipDist.y, min(len, vMBv2Params.y));
+}
+
+technique MotionBlurV2Pack
+{
+  pass p0
+  {
+    VertexShader = BaseWPOSVS() HDRPostProcessVS;
+    PixelShader = MBv2PackPS() HDRPostProcessPS;
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Tiles
+
+Texture2D<float4> MBv2_Tex0 : register(t0);
+Texture2D<float4> MBv2_Tex1 : register(t1);
+
+struct MBv2TileOut
+{
+	float4 Tile : SV_Target0;  // xy: primary velocity, zw: secondary velocity (0 = none)
+	float4 Info : SV_Target1;  // before the dilation xy: mean velocity; after it x: class, y: primary length
+};
+
+// 8x8 pixels to one texel. xy: longest velocity, zw: mean velocity.
+float4 MBv2Tile8PS(vtxOut IN) : SV_Target0
+{
+	const int2 base = int2(IN.WPos.xy) * 8;
+	const int2 last = int2(vMBv2Tile.xy);
+
+	float2 maxVel = 0;
+	float maxLen = -1;
+	float2 sum = 0;
+
+	[loop]
+	for (int y = 0; y < 8; ++y)
+	{
+		[loop]
+		for (int x = 0; x < 8; ++x)
+		{
+			const float4 v = MBv2_Tex0.Load(int3(min(base + int2(x, y), last), 0));
+			sum += v.xy;
+			if (v.w > maxLen)
+			{
+				maxLen = v.w;
+				maxVel = v.xy;
+			}
+		}
+	}
+
+	return float4(maxVel, sum / 64.0);
+}
+
+technique MotionBlurV2Tile8
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2Tile8PS();
+    CullMode = None;
+  }
+}
+
+// How much a velocity qualifies as the second direction of a tile: its length, scaled down
+// the closer it runs to the primary direction. Within 5 degrees there is no second direction.
+//
+// Centred, a smear the other way round is the same smear. Trailing it lies on the other side
+// of its pixels, and counts as a direction of its own.
+float MBv2SecondaryWeight(float2 v, float2 primaryDir)
+{
+	const float len = length(v);
+	const float d = dot(v, primaryDir) / max(len, 1e-4);
+	const float c = lerp(abs(d), d, vMBv2Half.w);
+	const float s = min(1.0 - c, 1.0);
+	return (c > 0.9962) ? 0.0 : len * s * s;
+}
+
+// 4x4 texels of the 8 pixel level to one 32 pixel tile.
+MBv2TileOut MBv2Tile32PS(vtxOut IN)
+{
+	const int2 base = int2(IN.WPos.xy) * 4;
+	const int2 last = int2(vMBv2Tile.xy);
+
+	float2 cand[16];
+	float2 primary = 0;
+	float primaryLen2 = -1;
+	float2 mean = 0;
+
+	[loop]
+	for (int i = 0; i < 16; ++i)
+	{
+		const float4 t = MBv2_Tex0.Load(int3(min(base + int2(i & 3, i >> 2), last), 0));
+		cand[i] = t.xy;
+		mean += t.zw;
+
+		const float len2 = dot(t.xy, t.xy);
+		if (len2 > primaryLen2)
+		{
+			primaryLen2 = len2;
+			primary = t.xy;
+		}
+	}
+
+	const float2 primaryDir = primary / max(sqrt(max(primaryLen2, 0.0)), 1e-4);
+
+	float2 secondary = 0;
+	float bestWeight = 0.5;
+
+	[loop]
+	for (int j = 0; j < 16; ++j)
+	{
+		const float w = MBv2SecondaryWeight(cand[j], primaryDir);
+		if (w > bestWeight)
+		{
+			bestWeight = w;
+			secondary = cand[j];
+		}
+	}
+
+	MBv2TileOut OUT;
+	OUT.Tile = float4(primary, secondary);
+	OUT.Info = float4(mean / 16.0, 0, 0);
+	return OUT;
+}
+
+technique MotionBlurV2Tile32
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2Tile32PS();
+    CullMode = None;
+  }
+}
+
+float MBv2BoxDist(float2 p, float2 h, float t)
+{
+	const float2 q = abs(p + h * clamp(t, -1.0, 1.0));
+	return max(q.x, q.y);
+}
+
+// Does a smear of half extent h, starting anywhere in the tile centred at p, touch the tile
+// centred at the origin? Both tiles are squares, so this is the segment p - h .. p + h against
+// a square of twice the size: the minimum of a convex piecewise linear function, taken at its
+// break points. A tile that does not move, or moves along the shared border, does not reach.
+bool MBv2Reaches(float2 p, float2 h)
+{
+	const float2 hs = float2(abs(h.x) > 1e-4 ? h.x : 1e-4, abs(h.y) > 1e-4 ? h.y : 1e-4);
+	const float a = hs.x - hs.y;
+	const float b = hs.x + hs.y;
+
+	float d = min(MBv2BoxDist(p, h, -1.0), MBv2BoxDist(p, h, 1.0));
+	d = min(d, MBv2BoxDist(p, h, -p.x / hs.x));
+	d = min(d, MBv2BoxDist(p, h, -p.y / hs.y));
+	d = min(d, MBv2BoxDist(p, h, (p.y - p.x) / (abs(a) > 1e-4 ? a : 1e-4)));
+	d = min(d, MBv2BoxDist(p, h, -(p.x + p.y) / (abs(b) > 1e-4 ? b : 1e-4)));
+
+	return d < MBV2_TILE_SIZE - 0.5;
+}
+
+// The same for a smear that lies t of its half extent behind its tile. It also
+// answers where the samples of a tile land: those lie the same way round, seen from the other end.
+//
+// The eight tiles around one always count. A pixel looks its tile up to 8 pixels off
+// (MBv2TileCoord), so a tile is also what the nearest pixels of its neighbours filter with,
+// whichever way the smear points: a tile that stood still beside a moving edge left single
+// pixels of that edge unblurred, and one classified uniform left single still pixels beside it
+// without the smear.
+bool MBv2SmearReaches(float2 p, float2 h)
+{
+	if (all(abs(p) < 1.5 * MBV2_TILE_SIZE))
+		return true;
+
+	return MBv2Reaches(p + h * vMBv2Half.w, h);
+}
+
+// Dilation and classification. A neighbour's velocity is taken over only when its smear can
+// actually sweep this tile, not unconditionally.
+//   0 still     - the filter leaves the pixel alone
+//   1 uniform   - every tile the samples touch moves alike: plain average, no depth
+//   2 single    - one direction, full filter
+//   3 dual      - two directions, full filter twice
+MBv2TileOut MBv2DilatePS(vtxOut IN)
+{
+	const int2 c = int2(IN.WPos.xy);
+	const int2 last = int2(vMBv2Tile.xy);
+	const int R = (int)vMBv2Tile.z;
+
+	float2 primary = 0;
+	float primaryLen2 = 0;
+
+	[loop]
+	for (int y = -R; y <= R; ++y)
+	{
+		[loop]
+		for (int x = -R; x <= R; ++x)
+		{
+			const int2 tc = c + int2(x, y);
+			if (any(tc < 0) || any(tc > last))
+				continue;
+
+			const float4 t = MBv2_Tex0.Load(int3(tc, 0));
+			const float2 p = float2(x, y) * MBV2_TILE_SIZE;
+
+			const float len2a = dot(t.xy, t.xy);
+			if (len2a > primaryLen2 && MBv2SmearReaches(p, t.xy))
+			{
+				primaryLen2 = len2a;
+				primary = t.xy;
+			}
+
+			const float len2b = dot(t.zw, t.zw);
+			if (len2b > primaryLen2 && MBv2SmearReaches(p, t.zw))
+			{
+				primaryLen2 = len2b;
+				primary = t.zw;
+			}
+		}
+	}
+
+	const float primaryLen = sqrt(primaryLen2);
+	const float2 primaryDir = primary / max(primaryLen, 1e-4);
+	const float tol = 0.05 * primaryLen + 0.25;
+
+	float2 secondary = 0;
+	float bestWeight = 0.5;
+	bool bUniform = true;
+
+	[loop]
+	for (int v = -R; v <= R; ++v)
+	{
+		[loop]
+		for (int u = -R; u <= R; ++u)
+		{
+			const int2 tc = c + int2(u, v);
+			if (any(tc < 0) || any(tc > last))
+				continue;
+
+			const float4 t = MBv2_Tex0.Load(int3(tc, 0));
+			const float2 p = float2(u, v) * MBV2_TILE_SIZE;
+
+			const float wa = MBv2SecondaryWeight(t.xy, primaryDir);
+			if (wa > bestWeight && MBv2SmearReaches(p, t.xy))
+			{
+				bestWeight = wa;
+				secondary = t.xy;
+			}
+
+			const float wb = MBv2SecondaryWeight(t.zw, primaryDir);
+			if (wb > bestWeight && MBv2SmearReaches(p, t.zw))
+			{
+				bestWeight = wb;
+				secondary = t.zw;
+			}
+
+			// The samples of this tile land in every tile its own smear reaches. All of those
+			// have to move as one for the depth-free average to be right.
+			if (MBv2SmearReaches(p, primary))
+			{
+				const float2 mean = MBv2_Tex1.Load(int3(tc, 0)).xy;
+				const float2 dm = mean - t.xy;
+				const float2 dp = t.xy - primary;
+				if (dot(dm, dm) > tol * tol || dot(dp, dp) > 4.0 * tol * tol)
+					bUniform = false;
+			}
+		}
+	}
+
+	float cls = 2.0;
+	if (primaryLen < 0.5)
+		cls = 0.0;
+	else if (dot(secondary, secondary) > 0.0)
+		cls = 3.0;
+	else if (bUniform)
+		cls = 1.0;
+
+	MBv2TileOut OUT;
+	OUT.Tile = float4(primary, secondary);
+	OUT.Info = float4(cls, primaryLen, 0, 0);
+	return OUT;
+}
+
+technique MotionBlurV2Dilate
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2DilatePS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Filter
+
+Texture2D<float4> MBv2F_Color              : register(t0);
+Texture2D<float4> MBv2F_VelDepth           : register(t1);
+Texture2D<float4> MBv2F_Tile               : register(t2);
+Texture2D<float4> MBv2F_Info               : register(t3);
+SamplerState MBv2F_LinearSampler           : register(s0); //linearClamp
+
+// Interleaved gradient noise: a function of the pixel alone, the same every frame.
+float MBv2Noise(float2 pix)
+{
+	return frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));
+}
+
+// pix is a pixel centre (SV_Position)
+float4 MBv2LoadVelDepth(float2 pix)
+{
+	return MBv2F_VelDepth.Load(int3(clamp(pix, 0.0, vMBv2Screen.xy - 1.0), 0));
+}
+
+float3 MBv2SampleColor(float2 pix)
+{
+	return MBv2F_Color.SampleLevel(MBv2F_LinearSampler, pix * vMBv2Screen.zw, 0).rgb;
+}
+
+// x: weight of a sample that smears over this pixel from in front of it
+// y: weight of a sample this pixel's own smear reaches, at the same depth or behind
+//
+// The depth tolerance is a share of the depth, not a fixed half metre, and equal depth counts
+// as background. A foreground sample carries the opacity of its own smear, 1 / its length, so
+// a fast and a slow object next to each other each deposit the right amount.
+//
+// lc is the centre's velocity along dir and r the sample's place on the line, both signed: the
+// smear of a sample is t of its half extent away from the sample itself.
+float2 MBv2SampleWeights(float4 center, float lc, float4 s, float2 dir, float r)
+{
+	const float ls = dot(s.xy, dir);
+	const float lenS = abs(ls);
+	const float fg = saturate((center.z - s.z) / (0.05 * center.z + 0.01));
+	const float cover = saturate(lenS - abs(r + vMBv2Half.w * ls) + 1.0);
+	const float spread = saturate(abs(lc) - abs(r + vMBv2Half.w * lc) + 1.0);
+	return float2(fg * cover / (1.0 + 2.0 * lenS), (1.0 - fg) * spread);
+}
+
+// A tile has one velocity for 32x32 pixels, the longest one near it. Sampling every pixel along
+// that would show the tiles wherever the motion turns (a roll, a wheel): each tile blurs along
+// its own chord. So a pixel that moves, and moves roughly along the tile direction, samples
+// along its own velocity instead; the tile still decides how far.
+float2 MBv2SampleDir(float2 tileVel, float2 centerVel)
+{
+	const float2 tileDir = tileVel / max(length(tileVel), 1e-4);
+	const float lenOwn = length(centerVel);
+	float2 ownDir = centerVel / max(lenOwn, 1e-4);
+	const float c = dot(ownDir, tileDir);
+	ownDir = (c < 0.0) ? -ownDir : ownDir;
+
+	const float w = saturate((lenOwn - 0.5) / 1.5) * saturate((abs(c) - 0.7) / 0.2);
+	return normalize(lerp(tileDir, ownDir, w));
+}
+
+// One direction. Foreground and background are accumulated apart; the picture is
+// bgColor * (1 - fgAlpha) + fgColor * fgAlpha.
+void MBv2Gather(float2 pix, float2 h, float dither, float4 center, float3 centerColor,
+                out float3 bgColor, out float3 fgColor, out float amount, out float fgAlpha)
+{
+	const float len = length(h);
+	const float2 dir = MBv2SampleDir(h, center.xy);
+	const float lc = dot(center.xy, dir);
+	const int pairs = (int)vMBv2Params.w;
+	const float stepPx = len / (float)pairs;
+
+	// What can smear over this pixel lies where the smear came from, seen the other way round
+	const float mid = -vMBv2Half.w * len;
+
+	// A pixel that moves against this direction is blurred by the samples on the other side,
+	// which belong to the pass of that direction
+	const float lenC = abs(lc) * ((lc < 0.0) ? 1.0 - vMBv2Half.w : 1.0);
+
+	float4 fg = 0;
+	float4 bg = float4(centerColor, 1.0);
+
+	[loop]
+	for (int i = 0; i < pairs; ++i)
+	{
+		const float r = ((float)i + 0.5 + dither) * stepPx;
+		const float r0 = mid + r;
+		const float r1 = mid - r;
+
+		const float4 s0 = MBv2LoadVelDepth(pix + dir * r0);
+		const float4 s1 = MBv2LoadVelDepth(pix + dir * r1);
+		const float3 c0 = MBv2SampleColor(pix + dir * r0);
+		const float3 c1 = MBv2SampleColor(pix + dir * r1);
+
+		const float2 w0 = MBv2SampleWeights(center, lc, s0, dir, r0);
+		const float2 w1 = MBv2SampleWeights(center, lc, s1, dir, r1);
+
+		// Each sample stands for stepPx pixels of the line
+		fg += float4(c0, 1.0) * (w0.x * stepPx) + float4(c1, 1.0) * (w1.x * stepPx);
+		bg += float4(c0, 1.0) * w0.y + float4(c1, 1.0) * w1.y;
+	}
+
+	fgAlpha = saturate(fg.a);
+	bgColor = bg.rgb / bg.a;
+	fgColor = fg.rgb / max(fg.a, 1e-5);
+	amount = max(fgAlpha, saturate(lenC / vMBv2Half.z));
+}
+
+// The tile is looked up a little off the pixel so that tile borders dissolve instead of
+// showing as lines. Fixed noise, the same every frame. pix is a pixel centre of the pass.
+int2 MBv2TileCoord(float2 pix)
+{
+	const float2 noise = float2(MBv2Noise(pix), MBv2Noise(pix + float2(47.0, 17.0))) - 0.5;
+	return int2(clamp((pix / vMBv2Half.z + noise * MBV2_TILE_JITTER) / MBV2_TILE_SIZE, 0.0, vMBv2Tile.xy));
+}
+
+// The tile a pixel centre of a half resolution pass lies in, without the jitter
+int2 MBv2HalfPlainTile(float2 pix)
+{
+	return int2(clamp(pix / (0.5 * MBV2_TILE_SIZE), 0.0, vMBv2Tile.xy));
+}
+
+// What the filter makes of one pixel, in layers: the picture is bg * (1 - fgAlpha) + fg.
+// Kept apart because the half resolution path puts the layer that smears over a pixel back
+// over a full resolution background.
+struct MBv2Layers
+{
+	float3 bg;          // the pixel's own layer
+	float3 fg;          // what smears over it from in front, premultiplied
+	float  fgAlpha;
+	float  fgAlphaMax;  // the larger one of two directions
+	float  amount;      // how far the pixel's own layer is blurred, 0..1
+};
+
+// pix and the content of the bound textures are in pixels of the pass; the tile velocities
+// come in full resolution pixels. cls 0 does nothing.
+MBv2Layers MBv2Resolve(float2 pix, int cls, float4 tile)
+{
+	const float3 centerColor = MBv2F_Color.Load(int3(pix, 0)).rgb;
+	const float4 center = MBv2LoadVelDepth(pix);
+
+	tile *= vMBv2Half.z;
+
+	// Checkerboard of two sample phases
+	const int2 q = int2(pix) & 1;
+	const float dither = (q.x == q.y) ? -0.25 : 0.25;
+
+	MBv2Layers L;
+	L.bg = centerColor;
+	L.fg = 0;
+	L.fgAlpha = 0;
+	L.fgAlphaMax = 0;
+	L.amount = 0;
+
+	[branch]
+	if (cls == 1)
+	{
+		// Everything the samples touch moves like this pixel: its own velocity is the exact one
+		const int pairs = (int)vMBv2Params.w;
+		const float2 stepVec = center.xy / (float)pairs;
+		const float2 mid = pix - center.xy * vMBv2Half.w;
+
+		float3 acc = centerColor;
+		[loop]
+		for (int i = 0; i < pairs; ++i)
+		{
+			const float2 o = stepVec * ((float)i + 0.5 + dither);
+			acc += MBv2SampleColor(mid + o) + MBv2SampleColor(mid - o);
+		}
+		L.bg = acc / (float)(2 * pairs + 1);
+		L.amount = saturate(center.w / vMBv2Half.z);
+	}
+	else if (cls >= 2)
+	{
+		float3 bg1 = centerColor;
+		float3 fg1 = 0;
+		float amount1 = 0;
+		float a1 = 0;
+		MBv2Gather(pix, tile.xy, dither, center, centerColor, bg1, fg1, amount1, a1);
+
+		L.bg = bg1;
+		L.fg = fg1 * a1;
+		L.fgAlpha = a1;
+		L.fgAlphaMax = a1;
+		L.amount = amount1;
+
+		[branch]
+		if (cls == 3)
+		{
+			float3 bg2 = centerColor;
+			float3 fg2 = 0;
+			float amount2 = 0;
+			float a2 = 0;
+			MBv2Gather(pix, tile.zw, dither, center, centerColor, bg2, fg2, amount2, a2);
+
+			// The two results are averaged by how much each one blurred; in layers that reads
+			const float w1 = amount1 + 1e-3;
+			const float w2 = amount2 + 1e-3;
+			const float k1 = w1 * (1.0 - a1);
+			const float k2 = w2 * (1.0 - a2);
+			L.bg = (bg1 * k1 + bg2 * k2) / max(k1 + k2, 1e-6);
+			L.fg = (fg1 * (a1 * w1) + fg2 * (a2 * w2)) / (w1 + w2);
+			L.fgAlpha = (a1 * w1 + a2 * w2) / (w1 + w2);
+			L.fgAlphaMax = max(a1, a2);
+			L.amount = max(amount1, amount2);
+		}
+	}
+
+	return L;
+}
+
+// Debug views, modulated by the local brightness because exposure is still to come.
+float3 MBv2DebugView(float3 result, int cls, float4 tile, float fgAlpha, bool bHalfRes)
+{
+	const int debugView = (int)vMBv2Params.z;
+	if (debugView > 0)
+	{
+		const float lum = max(dot(result, 1.0 / 3.0), 1e-4) * 3.0;
+		float3 dbg = 0;
+		if (debugView == 1)
+		{
+			dbg = (cls == 1) ? float3(0, 1, 0) : ((cls == 2) ? float3(1, 1, 0) : float3(1, 0, 0));
+			dbg.b = bHalfRes ? 1.0 : 0.0;
+		}
+		else if (debugView == 2)
+			dbg = float3(length(tile.xy), length(tile.zw), 0) / max(vMBv2Params.y, 1.0);
+		else
+			dbg = fgAlpha;
+		result = lerp(result, dbg * lum, 0.6);
+	}
+	return result;
+}
+
+float4 MBv2FilterPS(vtxOut IN) : SV_Target0
+{
+	const float2 pix = IN.WPos.xy;
+	const int2 tileCoord = MBv2TileCoord(pix);
+
+	const float4 info = MBv2F_Info.Load(int3(tileCoord, 0));
+	int cls = (int)(info.x + 0.5);
+
+	// Still tile: the target already holds the source image. Long tile beside a half resolution
+	// path: that one writes the pixel.
+	if (cls == 0 || (vMBv2Half.x > 0.5 && info.y > vMBv2Half.y))
+	{
+		cls = 0;
+		discard;
+	}
+
+	const float4 tile = MBv2F_Tile.Load(int3(tileCoord, 0));
+	const MBv2Layers L = MBv2Resolve(pix, cls, tile);
+
+	float3 result = L.bg * (1.0 - L.fgAlpha) + L.fg;
+	result = MBv2DebugView(result, cls, tile, L.fgAlphaMax, false);
+
+	// For the post filter alpha is how much this pixel was blurred, never 0: 0 is the cleared
+	// target, a pixel the filter did not write. A still pixel under the faint end of a smear
+	// counts in full: that is where the two sample phases differ by a whole sample.
+	const float filterAmount = max(L.amount, saturate(L.fgAlphaMax * 8.0));
+	return float4(result, (vMBv2Tile.z > 0.5) ? max(filterAmount, 1.0 / 64.0) : 1.0);
+}
+
+technique MotionBlurV2Filter
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2FilterPS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Post filter (r_MotionBlurPostFilter)
+//
+// The filter takes its samples in two interleaved phases. A pixel's four neighbours are all of
+// the other phase, so averaging with them removes the checkerboard this leaves - but only
+// between pixels that are blurred: the weight is the smaller of the two blur amounts, and a
+// sharp pixel next to a smear stays exactly what it was.
+
+Texture2D<float4> MBv2P_Filtered           : register(t0);
+
+float4 MBv2PostFilterPS(vtxOut IN) : SV_Target0
+{
+	const int3 p = int3(IN.WPos.xy, 0);
+	const float4 c = MBv2P_Filtered.Load(p);
+
+	if (c.a == 0.0)
+		discard;
+
+	const float4 n0 = MBv2P_Filtered.Load(p, int2(-1,  0));
+	const float4 n1 = MBv2P_Filtered.Load(p, int2( 1,  0));
+	const float4 n2 = MBv2P_Filtered.Load(p, int2( 0, -1));
+	const float4 n3 = MBv2P_Filtered.Load(p, int2( 0,  1));
+
+	const float4 w = 0.5 * min(c.a, float4(n0.a, n1.a, n2.a, n3.a));
+	const float3 acc = c.rgb + n0.rgb * w.x + n1.rgb * w.y + n2.rgb * w.z + n3.rgb * w.w;
+
+	return float4(acc / (1.0 + dot(w, 1.0)), 1.0);
+}
+
+technique MotionBlurV2PostFilter
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2PostFilterPS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Shutter open longer than a frame: the frames of the shutter time,
+// each blurred over its own time step, are averaged. Eight slots hold them.
+
+float4 vMBv2Accum[3]; // add: [0].x = share of the new frame in its slot. Resolve: the weights of the
+                      // eight slots and, in [2].x, of the texture that holds this frame alone
+
+Texture2D<float4> MBv2A_Slot0 : register(t0);
+Texture2D<float4> MBv2A_Slot1 : register(t1);
+Texture2D<float4> MBv2A_Slot2 : register(t2);
+Texture2D<float4> MBv2A_Slot3 : register(t3);
+Texture2D<float4> MBv2A_Slot4 : register(t4);
+Texture2D<float4> MBv2A_Slot5 : register(t5);
+Texture2D<float4> MBv2A_Slot6 : register(t6);
+Texture2D<float4> MBv2A_Slot7 : register(t7);
+Texture2D<float4> MBv2A_Frame : register(t8);
+
+// Kept finite and inside what the slots' format holds: an infinite value would stay in the
+// average for the whole shutter time.
+float4 MBv2AccumAddPS(vtxOut IN) : SV_Target0
+{
+	const float3 c = MBv2A_Slot0.Load(int3(IN.WPos.xy, 0)).rgb;
+	return float4(clamp(c, 0.0, 64000.0), vMBv2Accum[0].x);
+}
+
+// Added to the target: the weights of the slots sum to one and this frame counts minus one, so
+// a pixel that is the same in all of them gets zero. Slots without a weight are not read.
+float4 MBv2AccumResolvePS(vtxOut IN) : SV_Target0
+{
+	const int3 p = int3(IN.WPos.xy, 0);
+	float3 c = 0;
+	[branch] if (vMBv2Accum[0].x != 0.0) c += MBv2A_Slot0.Load(p).rgb * vMBv2Accum[0].x;
+	[branch] if (vMBv2Accum[0].y != 0.0) c += MBv2A_Slot1.Load(p).rgb * vMBv2Accum[0].y;
+	[branch] if (vMBv2Accum[0].z != 0.0) c += MBv2A_Slot2.Load(p).rgb * vMBv2Accum[0].z;
+	[branch] if (vMBv2Accum[0].w != 0.0) c += MBv2A_Slot3.Load(p).rgb * vMBv2Accum[0].w;
+	[branch] if (vMBv2Accum[1].x != 0.0) c += MBv2A_Slot4.Load(p).rgb * vMBv2Accum[1].x;
+	[branch] if (vMBv2Accum[1].y != 0.0) c += MBv2A_Slot5.Load(p).rgb * vMBv2Accum[1].y;
+	[branch] if (vMBv2Accum[1].z != 0.0) c += MBv2A_Slot6.Load(p).rgb * vMBv2Accum[1].z;
+	[branch] if (vMBv2Accum[1].w != 0.0) c += MBv2A_Slot7.Load(p).rgb * vMBv2Accum[1].w;
+	[branch] if (vMBv2Accum[2].x != 0.0) c += MBv2A_Frame.Load(p).rgb * vMBv2Accum[2].x;
+	return float4(c, 0.0);
+}
+
+technique MotionBlurV2AccumAdd
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2AccumAddPS();
+    CullMode = None;
+  }
+}
+
+technique MotionBlurV2AccumResolve
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2AccumResolvePS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Half resolution path (r_MotionBlurHalfRes)
+//
+// A trail of more than 16 pixels to either side has no detail along its direction that half
+// the resolution could not hold, and its samples are the expensive ones: far apart, each a
+// cache miss. Tiles with such a trail are filtered at half resolution. What must not go soft
+// with them is a pixel that does not move itself and only has something smearing over it, so
+// the filter result is kept in two layers and only the smear is taken from half resolution
+// where the pixel's own layer is sharp.
+
+// Which tiles the half resolution passes have to visit.
+//   x: a long tile is next to this one - the full resolution pixels that take the half
+//      resolution result look their tile up to 8 pixels off, and read a bilinear footprint
+//   y: a sample of such a pixel can land here
+Texture2D<float4> MBv2M_Info               : register(t0);
+
+float4 MBv2HalfMaskPS(vtxOut IN) : SV_Target0
+{
+	const int2 c = int2(IN.WPos.xy);
+	const int2 last = int2(vMBv2Tile.xy);
+	const int R = (int)vMBv2Tile.z;
+
+	float nextToLong = 0;
+	float inReach = 0;
+
+	[loop]
+	for (int y = -R; y <= R; ++y)
+	{
+		[loop]
+		for (int x = -R; x <= R; ++x)
+		{
+			const int2 tc = c + int2(x, y);
+			if (any(tc < 0) || any(tc > last))
+				continue;
+
+			if (MBv2M_Info.Load(int3(tc, 0)).y > vMBv2Half.y)
+			{
+				inReach = 1;
+				if (abs(x) <= 1 && abs(y) <= 1)
+					nextToLong = 1;
+			}
+		}
+	}
+
+	return float4(nextToLong, inReach, 0, 0);
+}
+
+technique MotionBlurV2HalfMask
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2HalfMaskPS();
+    CullMode = None;
+  }
+}
+
+// 2x2 pixels to one. The nearest of the four is the reference: the others count by how close
+// their depth is to it, so a half resolution pixel on an edge is the front surface and not a
+// mix of two.
+Texture2D<float4> MBv2D_Color              : register(t0);
+Texture2D<float4> MBv2D_VelDepth           : register(t1);
+Texture2D<float4> MBv2D_Mask               : register(t2);
+
+struct MBv2HalfDownOut
+{
+	float4 Color    : SV_Target0;
+	float4 VelDepth : SV_Target1;  // as the full resolution one, lengths in half resolution pixels
+};
+
+MBv2HalfDownOut MBv2HalfDownPS(vtxOut IN)
+{
+	if (MBv2D_Mask.Load(int3(MBv2HalfPlainTile(IN.WPos.xy), 0)).y < 0.5)
+		discard;
+
+	const int2 base = int2(IN.WPos.xy) * 2;
+	const int2 last = int2(vMBv2Screen.xy) - 1;
+
+	float4 vd[4];
+	float3 col[4];
+	float zNear = 1e30;
+
+	[unroll]
+	for (int i = 0; i < 4; ++i)
+	{
+		const int3 tc = int3(min(base + int2(i & 1, i >> 1), last), 0);
+		vd[i] = MBv2D_VelDepth.Load(tc);
+		col[i] = MBv2D_Color.Load(tc).rgb;
+		zNear = min(zNear, vd[i].z);
+	}
+
+	const float tol = 0.05 * zNear + 0.01;
+
+	float3 c = 0;
+	float2 v = 0;
+	float wsum = 0;
+
+	[unroll]
+	for (int j = 0; j < 4; ++j)
+	{
+		const float w = saturate(1.0 - (vd[j].z - zNear) / tol);
+		c += col[j] * w;
+		v += vd[j].xy * w;
+		wsum += w;
+	}
+
+	// The nearest pixel itself always counts in full
+	c /= wsum;
+	v /= wsum;
+
+	MBv2HalfDownOut OUT;
+	OUT.Color = float4(c, 1.0);
+	OUT.VelDepth = float4(v * 0.5, zNear, length(v) * 0.5);
+	return OUT;
+}
+
+technique MotionBlurV2HalfDown
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2HalfDownPS();
+    CullMode = None;
+  }
+}
+
+// The filter itself, on the half resolution textures.
+Texture2D<float4> MBv2F_Mask               : register(t4);
+
+struct MBv2LayerOut
+{
+	float4 Fg : SV_Target0;  // rgb: what smears over the pixel, premultiplied, a: its opacity
+	float4 Bg : SV_Target1;  // rgb: the pixel's own layer, a: blur amount for the post filter
+};
+
+MBv2LayerOut MBv2HalfFilterPS(vtxOut IN)
+{
+	const float2 pix = IN.WPos.xy;
+	const bool bWanted = MBv2F_Mask.Load(int3(MBv2HalfPlainTile(pix), 0)).x > 0.5;
+
+	if (!bWanted)
+		discard;
+
+	// The tile a pixel filters with is its own jittered one, long or not: its full resolution
+	// neighbours each decide for themselves.
+	const int2 tileCoord = MBv2TileCoord(pix);
+	const float4 info = MBv2F_Info.Load(int3(tileCoord, 0));
+	const int cls = bWanted ? (int)(info.x + 0.5) : 0;
+	const float4 tile = MBv2F_Tile.Load(int3(tileCoord, 0));
+
+	const MBv2Layers L = MBv2Resolve(pix, cls, tile);
+
+	MBv2LayerOut OUT;
+	OUT.Fg = float4(L.fg, L.fgAlpha);
+	OUT.Bg = float4(L.bg, max(L.amount, saturate(L.fgAlphaMax * 8.0)));
+	return OUT;
+}
+
+technique MotionBlurV2HalfFilter
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2HalfFilterPS();
+    CullMode = None;
+  }
+}
+
+// The post filter of the two sample phases, on both layers
+Texture2D<float4> MBv2HP_Fg                : register(t0);
+Texture2D<float4> MBv2HP_Bg                : register(t1);
+Texture2D<float4> MBv2HP_Mask              : register(t2);
+
+MBv2LayerOut MBv2HalfPostFilterPS(vtxOut IN)
+{
+	if (MBv2HP_Mask.Load(int3(MBv2HalfPlainTile(IN.WPos.xy), 0)).x < 0.5)
+		discard;
+
+	const int3 p = int3(IN.WPos.xy, 0);
+
+	const float4 cf = MBv2HP_Fg.Load(p);
+	const float4 cb = MBv2HP_Bg.Load(p);
+
+	const float4 f0 = MBv2HP_Fg.Load(p, int2(-1,  0));
+	const float4 f1 = MBv2HP_Fg.Load(p, int2( 1,  0));
+	const float4 f2 = MBv2HP_Fg.Load(p, int2( 0, -1));
+	const float4 f3 = MBv2HP_Fg.Load(p, int2( 0,  1));
+
+	const float4 b0 = MBv2HP_Bg.Load(p, int2(-1,  0));
+	const float4 b1 = MBv2HP_Bg.Load(p, int2( 1,  0));
+	const float4 b2 = MBv2HP_Bg.Load(p, int2( 0, -1));
+	const float4 b3 = MBv2HP_Bg.Load(p, int2( 0,  1));
+
+	const float4 w = 0.5 * min(cb.a, float4(b0.a, b1.a, b2.a, b3.a));
+	const float norm = 1.0 / (1.0 + dot(w, 1.0));
+
+	MBv2LayerOut OUT;
+	OUT.Fg = (cf + f0 * w.x + f1 * w.y + f2 * w.z + f3 * w.w) * norm;
+	OUT.Bg = float4((cb.rgb + b0.rgb * w.x + b1.rgb * w.y + b2.rgb * w.z + b3.rgb * w.w) * norm, cb.a);
+	return OUT;
+}
+
+technique MotionBlurV2HalfPostFilter
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2HalfPostFilterPS();
+    CullMode = None;
+  }
+}
+
+// Back to full resolution, for exactly the pixels the full resolution filter left out. The
+// four half resolution pixels around one count bilinearly and by how well their depth matches,
+// so that a pixel beside an edge takes the layers of its own side.
+Texture2D<float4> MBv2U_HalfFg             : register(t4);
+Texture2D<float4> MBv2U_HalfBg             : register(t5);
+Texture2D<float4> MBv2U_HalfVelDepth       : register(t6);
+
+float4 MBv2UpsamplePS(vtxOut IN) : SV_Target0
+{
+	const float2 pix = IN.WPos.xy;
+	const int2 tileCoord = MBv2TileCoord(pix);
+
+	const float4 info = MBv2F_Info.Load(int3(tileCoord, 0));
+	const int cls = (int)(info.x + 0.5);
+
+	if (cls == 0 || info.y <= vMBv2Half.y)
+		discard;
+
+	const float4 tile = MBv2F_Tile.Load(int3(tileCoord, 0));
+	const float4 center = MBv2LoadVelDepth(pix);
+	const float3 centerColor = MBv2F_Color.Load(int3(pix, 0)).rgb;
+
+	const float2 hp = pix * 0.5 - 0.5;
+	const float2 base = floor(hp);
+	const float2 f = hp - base;
+	const float tol = 0.05 * center.z + 0.01;
+
+	float4 fg = 0;
+	float4 bg = 0;
+	float wsum = 0;
+
+	[unroll]
+	for (int i = 0; i < 4; ++i)
+	{
+		const float2 o = float2(i & 1, i >> 1);
+		const int3 tc = int3(clamp(base + o, 0.0, vMBv2HalfLast.xy), 0);
+		const float2 wb = lerp(1.0 - f, f, o);
+		const float dz = (MBv2U_HalfVelDepth.Load(tc).z - center.z) / tol;
+		const float w = wb.x * wb.y / (1.0 + 4.0 * dz * dz) + 1e-5;
+
+		fg += MBv2U_HalfFg.Load(tc) * w;
+		bg += MBv2U_HalfBg.Load(tc) * w;
+		wsum += w;
+	}
+
+	fg /= wsum;
+	bg /= wsum;
+
+	// A pixel that moves less than a half resolution pixel keeps its own full resolution
+	// colour under whatever smears over it.
+	const float ownLayer = saturate(center.w * 0.5);
+
+	float3 result = lerp(centerColor, bg.rgb, ownLayer) * (1.0 - fg.a) + fg.rgb;
+	result = MBv2DebugView(result, cls, tile, fg.a, true);
+
+	// The two sample phases were already filtered at half resolution: the post filter that
+	// follows is told to leave these pixels very nearly alone.
+	return float4(result, (vMBv2Tile.z > 0.5) ? 1.0 / 64.0 : 1.0);
+}
+
+technique MotionBlurV2Upsample
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = MBv2UpsamplePS();
+    CullMode = None;
+  }
+}

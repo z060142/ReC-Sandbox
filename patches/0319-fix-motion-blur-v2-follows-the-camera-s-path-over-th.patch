@@ -1,0 +1,276 @@
+From 8861c7271ca9cb5ed6119cf95f2a0559d833cc2f Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Wed, 30 Dec 2026 19:23:14 +0800
+Subject: [PATCH 319/329] fix: motion blur v2 follows the camera's path over
+ the shutter time
+
+At long shutters the trail was last frame's movement times shutter over
+frame time, so a tremble of less than a pixel switched a long blur on and
+off. r_MotionBlurCameraPath (default 1) keeps the view matrices of the last
+frames and takes the camera's part of the trail from the view at the moment
+the shutter opened. An object's own movement is stretched to the shutter
+time only above about 0.5 to 2 pixels per frame.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../RenderDll/Common/RendererCVars.cpp        |  8 ++
+ .../RenderDll/Common/RendererCVars.h          |  1 +
+ .../GraphicsPipeline/MotionBlur.cpp           | 80 +++++++++++++++++++
+ .../XRenderD3D9/GraphicsPipeline/MotionBlur.h | 17 ++++
+ .../CinematicCamera/docs/ConsoleReference.md  | 22 +++++
+ Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx | 25 ++++--
+ 6 files changed, 147 insertions(+), 6 deletions(-)
+
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+index 5140abd2..2af4e6da 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+@@ -340,6 +340,7 @@ int CRendererCVars::CV_r_MotionBlurMethod;
+ int CRendererCVars::CV_r_MotionBlurDebug;
+ int CRendererCVars::CV_r_MotionBlurPostFilter;
+ int CRendererCVars::CV_r_MotionBlurHalfRes;
++int CRendererCVars::CV_r_MotionBlurCameraPath;
+ int CRendererCVars::CV_r_MotionBlurGBufferVelocity;
+ float CRendererCVars::CV_r_MotionBlurThreshold;
+ int CRendererCVars::CV_r_MaxFrameLatency;
+@@ -1762,6 +1763,13 @@ void CRendererCVars::InitCVars()
+ 	               "0 - centred on where the object is now, half of it ahead of the object\n"
+ 	               "Default: 1");
+ 
++	REGISTER_CVAR3("r_MotionBlurCameraPath", CV_r_MotionBlurCameraPath, 1, VF_NULL,
++	               "How r_MotionBlurMethod 1 gets the length of a trail when the shutter is open longer than a frame.\n"
++	               "1 - the camera's share is what the camera really moved while the shutter was open, from its\n"
++	               "    last poses; an object's own movement of under about a pixel a frame is not stretched\n"
++	               "0 - the movement of the last frame, stretched to the shutter time\n"
++	               "Default: 1");
++
+ 	REGISTER_CVAR3("r_MotionBlurHalfRes", CV_r_MotionBlurHalfRes, 0, VF_NULL,
+ 	               "r_MotionBlurMethod 1 filters long trails at half resolution.\n"
+ 	               "Only tiles whose trail reaches more than 16 pixels to either side; everything else,\n"
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.h b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+index 4f023ba4..3a8906ca 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.h
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+@@ -106,6 +106,7 @@ public:
+ 	static int   CV_r_MotionBlurDebug;
+ 	static int   CV_r_MotionBlurPostFilter;
+ 	static int   CV_r_MotionBlurHalfRes;
++	static int   CV_r_MotionBlurCameraPath;
+ 	static int   CV_r_MotionBlurGBufferVelocity;
+ 	static float CV_r_MotionBlurThreshold;
+ 	static int   CV_r_MaxFrameLatency;
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index 04300f2d..91839c4c 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -25,6 +25,73 @@ float CMotionBlurStage::ComputeMotionScale()
+ 	return exposureTime / timeStep;
+ }
+ 
++void CMotionBlurStage::GetV2ShutterView(const SRenderViewInfo& viewInfo, Matrix44A& shutterView, float& cameraScale, bool& bCameraPath)
++{
++	// The newest pose is this frame's. The one before it is whatever the view calls the
++	// previous camera: when that is not the pose kept here (first frame, frames in which the
++	// stage did not run), or the view turned so far that it is a cut, the older ones go.
++	const float timeStep = std::max(gEnv->pTimer->GetFrameTime(), 1e-6f);
++
++	const int keep = min(m_v2CameraPoseCount, eV2MaxCameraPoses - 1);
++	for (int i = keep; i > 0; --i)
++		m_v2CameraPoses[i] = m_v2CameraPoses[i - 1];
++	m_v2CameraPoses[0].view = viewInfo.viewMatrix;
++	m_v2CameraPoses[0].timeStep = timeStep;
++	m_v2CameraPoseCount = keep + 1;
++
++	bool bContinuous = m_v2CameraPoseCount >= 2;
++	if (bContinuous)
++	{
++		const float* a = m_v2CameraPoses[1].view.GetData();
++		const float* b = viewInfo.prevCameraMatrix.GetData();
++		float diff = 0.0f;
++		for (int i = 0; i < 16; ++i)
++			diff = max(diff, fabsf(a[i] - b[i]));
++		bContinuous = diff < 1e-3f;
++	}
++	{
++		const Matrix44A& c = viewInfo.viewMatrix;
++		const Matrix44A& p = viewInfo.prevCameraMatrix;
++		const float turn = c.m02 * p.m02 + c.m12 * p.m12 + c.m22 * p.m22;
++		if (turn < 0.866f)
++			bContinuous = false;
++	}
++	if (!bContinuous)
++	{
++		m_v2CameraPoses[1].view = viewInfo.prevCameraMatrix;
++		m_v2CameraPoses[1].timeStep = timeStep;
++		m_v2CameraPoseCount = 2;
++	}
++
++	// An EXR capture that averages several renders steps the time itself: one render, one gap
++	float subFrameScale = 1.0f;
++	bCameraPath = CRenderer::CV_r_MotionBlurCameraPath != 0 && !CSceneReferredExport::Get().GetSubFrameMotionScale(subFrameScale);
++	if (!bCameraPath)
++	{
++		shutterView = viewInfo.prevCameraMatrix;
++		cameraScale = ComputeMotionScale();
++		return;
++	}
++
++	// Walk back through the poses until the shutter time is used up. Between two poses the
++	// matrix is blended element by element: they are a frame apart. When the poses run out the
++	// oldest one stands in, and the trail is shorter for those frames.
++	float remaining = gEnv->pTimer->GetTimeScale() / std::max(CRenderer::CV_r_MotionBlurShutterSpeed, 1e-6f);
++	shutterView = m_v2CameraPoses[0].view;
++	for (int i = 0; i + 1 < m_v2CameraPoseCount && remaining > 0.0f; ++i)
++	{
++		const float step = m_v2CameraPoses[i].timeStep;
++		const float t = min(remaining / step, 1.0f);
++		const float* a = m_v2CameraPoses[i].view.GetData();
++		const float* b = m_v2CameraPoses[i + 1].view.GetData();
++		float* o = shutterView.GetData();
++		for (int k = 0; k < 16; ++k)
++			o[k] = a[k] + (b[k] - a[k]) * t;
++		remaining -= step;
++	}
++	cameraScale = 1.0f;
++}
++
+ void CMotionBlurStage::Execute()
+ {
+ 	FUNCTION_PROFILER_RENDERER();
+@@ -79,6 +146,15 @@ void CMotionBlurStage::Execute()
+ 	{
+ 		const bool bHalfRes = CRenderer::CV_r_MotionBlurHalfRes != 0 &&
+ 		                      PrepareV2HalfResources(m_graphicsPipelineResources.m_pTexHDRTarget->GetWidth(), m_graphicsPipelineResources.m_pTexHDRTarget->GetHeight());
++
++		Matrix44A shutterView;
++		float cameraScale = 1.0f;
++		bool bCameraPath = false;
++		GetV2ShutterView(viewInfo[0], shutterView, cameraScale, bCameraPath);
++		Matrix44A mViewProjShutter = shutterView * GetUtils().m_pProj * GetUtils().m_pScaleBias;
++		m_v2ViewProjShutter = mViewProjShutter;
++		m_v2PackParams = Vec4(cameraScale, bCameraPath ? 1.0f : 0.0f, 0, 0);
++
+ 		ExecuteV2(mViewProjPrev, bCopyHDRTarget, vpWidth, vpHeight, bHalfRes);
+ 		return;
+ 	}
+@@ -424,6 +500,10 @@ void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, i
+ 		// exactly as the stock pack pass does.
+ 		mViewProjPrev.Transpose();
+ 		m_passV2Pack.SetConstantArray(viewProjPrevName, (Vec4*)mViewProjPrev.GetData(), 4, eHWSC_Pixel);
++		static CCryNameR viewProjShutterName("mViewProjShutter");
++		static CCryNameR packName("vMBv2Pack");
++		m_passV2Pack.SetConstantArray(viewProjShutterName, (Vec4*)m_v2ViewProjShutter.GetData(), 4, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(packName, m_v2PackParams, eHWSC_Pixel);
+ 		m_passV2Pack.SetConstant(dirBlurName, dirBlurParam, eHWSC_Pixel);
+ 		m_passV2Pack.SetConstant(radBlurName, radBlurParam, eHWSC_Pixel);
+ 		m_passV2Pack.SetConstant(paramsName, mbParams, eHWSC_Pixel);
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+index 12f34e0b..80722e1a 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+@@ -69,6 +69,23 @@ private:
+ 	_smart_ptr<CTexture> m_pTexV2Filtered;     // full resolution, filter output on its way to the post filter. a: blur amount, 0 = not written
+ 	int                  m_v2ResourceGeneration = 0;
+ 
++	// r_MotionBlurCameraPath: the view matrices of the last frames, newest first, each with the
++	// time that passed since the one before it
++	struct SV2CameraPose
++	{
++		Matrix44A view;
++		float     timeStep;
++	};
++	enum { eV2MaxCameraPoses = 48 };
++	SV2CameraPose m_v2CameraPoses[eV2MaxCameraPoses];
++	Matrix44A     m_v2ViewProjShutter;  // as the shader takes it
++	Vec4          m_v2PackParams = Vec4(1, 0, 0, 0);
++	int           m_v2CameraPoseCount = 0;
++
++	// The view matrix of the moment the shutter opened, and what the reprojection through it
++	// still has to be multiplied by
++	void GetV2ShutterView(const SRenderViewInfo& viewInfo, Matrix44A& shutterView, float& cameraScale, bool& bCameraPath);
++
+ 	// r_MotionBlurHalfRes: tiles with a long trail are filtered at half resolution, as two layers
+ 	// (what smears over the pixel, and the pixel's own layer), and put back over the full
+ 	// resolution picture.
+diff --git a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+index 0727b4c0..7894dd54 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
++++ b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+@@ -679,6 +679,28 @@ does not apply to it. `r_MotionBlurQuality` 0 / 1 / 2 takes 6 / 8 / 12 sample pa
+ Only mixes pixels that are both blurred; a sharp pixel next to a smear is left as it is. Set to 0
+ to see the raw sample pattern.
+ 
++### r_MotionBlurCameraPath
++
++| | |
++| --- | --- |
++| Default | 1 |
++| Purpose | How the v2 filter gets the length of a trail when the shutter is open longer than a frame. |
++
++A frame only knows what moved since the frame before. With 0 that movement is stretched to the
++shutter time: at 1/10 s and 60 frames a second, six times. A view that trembles by a fraction of
++a pixel then shows a trail of several pixels that comes and goes, and a short push of the mouse
++shows the trail of a long one. With 1 the stage keeps the camera's last poses and blurs along
++what the camera really moved since the shutter opened. The trail of a short push is then as long
++as the push and stays for as long as the shutter time.
++
++Objects have only their last frame to go by. What an object moved apart from the camera is still
++stretched to the shutter time, except when it is under about a pixel in the frame: that is not
++stretched, so an object that only trembles does not grow a trail.
++
++The poses are dropped when the view turns more than 30 degrees in a frame, which is taken for a
++cut. An EXR capture that averages several renders per frame steps the time itself and does not
++use this.
++
+ ### r_MotionBlurTrail
+ 
+ | | |
+diff --git a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+index 1f78dd17..cf391333 100644
+--- a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+@@ -279,6 +279,9 @@ float4 vMBv2Half;    // r_MotionBlurHalfRes. x: 0 off, 1 a full resolution pass
+                      // z: pixels of this pass per full resolution pixel (1 or 0.5)
+                      // w: r_MotionBlurTrail
+ float4 vMBv2HalfLast; // xy: last valid texel of the half resolution targets
++float4x4 mViewProjShutter; // the view when the shutter opened (r_MotionBlurCameraPath), else the previous frame's
++float4 vMBv2Pack;    // x: what the way through mViewProjShutter is multiplied by, y: 1 = small movements
++                     // of an object itself are not stretched beyond what they were
+ 
+ /////////////////////////////////////////////////////////////////////////////////////////////////
+ // Pack: xy = half extent (px), z = linear depth (m), w = length of xy
+@@ -295,14 +298,24 @@ float4 MBv2PackPS(vtxOutWPOS IN) : SV_Target0
+ 	float3 vPrevPos = mViewProjPrev[0].xyw * vPosWS.x + (mViewProjPrev[1].xyw * vPosWS.y + (mViewProjPrev[2].xyw * vPosWS.z + mViewProjPrev[3].xyw));
+ 	vPrevPos.xy /= vPrevPos.z;
+ 
+-	float2 vCurrPos = IN.baseTC.xy;
++	float3 vShutterPos = mViewProjShutter[0].xyw * vPosWS.x + (mViewProjShutter[1].xyw * vPosWS.y + (mViewProjShutter[2].xyw * vPosWS.z + mViewProjShutter[3].xyw));
++	vShutterPos.xy /= vShutterPos.z;
+ 
+-	const float4 vVelocityObjs = GetTexture2D(MBv2Pk_VelObj, MBv2Pk_Sampler, IN.baseTC.xy);
+-	vCurrPos.xy = (vVelocityObjs.x == 0) ? vCurrPos.xy : 0;
+-	vPrevPos.xy = (vVelocityObjs.x == 0) ? vPrevPos.xy : DecodeMotionVector(vVelocityObjs.xy);
++	// UV travelled while the shutter is open. The camera's share comes from where the camera
++	// was when the shutter opened. One frame's movement stretched to the shutter time instead
++	// turns a tremble of a fraction of a pixel into a trail that comes and goes.
++	float2 vVelocity = (vShutterPos.xy - IN.baseTC.xy) * vMBv2Pack.x;
+ 
+-	// UV travelled while the shutter is open
+-	float2 vVelocity = (vPrevPos.xy - vCurrPos.xy) * vMBv2Params.x;
++	// An object has only its last frame to go by. What it moved apart from the camera is
++	// stretched to the shutter time, unless that is so little that it may be no movement at all.
++	const float4 vVelocityObjs = GetTexture2D(MBv2Pk_VelObj, MBv2Pk_Sampler, IN.baseTC.xy);
++	if (vVelocityObjs.x != 0)
++	{
++		const float2 vOwn = DecodeMotionVector(vVelocityObjs.xy) - (vPrevPos.xy - IN.baseTC.xy);
++		const float fOwnPx = length(vOwn * vMBv2Screen.xy);
++		const float fFull = max(1.0 - vMBv2Pack.y, smoothstep(0.5, 2.0, fOwnPx));
++		vVelocity += vOwn * lerp(min(vMBv2Params.x, 1.0), vMBv2Params.x, fFull);
++	}
+ 
+ 	// Radial and directional blur of the post effect; both parameters are zero when it is unused.
+ 	float2 vBlur = vRadBlurParam.xy - IN.baseTC.xy * vDirectionalBlur.zw;
+-- 
+2.47.1.windows.1
+

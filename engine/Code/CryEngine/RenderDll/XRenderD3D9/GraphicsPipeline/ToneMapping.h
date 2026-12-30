@@ -15,11 +15,20 @@ public:
 		: CGraphicsPipelineStage(graphicsPipeline)
 		, m_passToneMapping(&graphicsPipeline)
 		, m_passFixedExposureToneMapping(&graphicsPipeline)
-		, m_passExportNegativeCopy(&graphicsPipeline) {}
+		, m_passExportNegativeCopy(&graphicsPipeline)
+		, m_passSubFrameFirst(&graphicsPipeline)
+		, m_passSubFrameAdd(&graphicsPipeline)
+		, m_passSubFrameResolve(&graphicsPipeline) {}
 
 	void Execute();
 	void ExecuteDebug();
 	void ExecuteFixedExposure(CTexture* pColorTex, CTexture* pDepthTex);
+
+	//! The EXR capture's sub-frame sum (MotionBlurDofSpec.md P4): adds $HDRTarget to the fp32
+	//! accumulation target and, on the last render of an output frame, writes the average back.
+	//! Runs after motion blur and ahead of the half resolution downsample. Returns at once unless
+	//! a capture with r_SceneReferredExportSubFrames > 1 is armed.
+	void ExecuteSubFrameAccumulation();
 
 	void DisplayDebugInfo();
 
@@ -46,6 +55,16 @@ private:
 	//! S6's negative tap: a straight blit of $HDRTarget into the export ring. The graded tap needs
 	//! no pass at all - it is a second render target on the tone map itself.
 	CStretchRectPass     m_passExportNegativeCopy;
+
+	//! The sub-frame sum: the same shader with and without additive blending (step 0 overwrites,
+	//! so the target never needs a clear), and the copy that puts the average back.
+	CFullscreenPass      m_passSubFrameFirst;
+	CFullscreenPass      m_passSubFrameAdd;
+	CFullscreenPass      m_passSubFrameResolve;
+	//! The passes hold a reference to the fp32 target for as long as it is bound, so they are
+	//! unbound when the capture is over; the generation makes them set up again for the next one.
+	bool                 m_bSubFramePassesBound = false;
+	int                  m_subFrameGeneration = 0;
 
 	//! What the sun-shaft atmospheric condition resolved to on the LAST Execute(), kept so that
 	//! r_HDRDebug 1 reports the numbers the frame was actually drawn with rather than recomputing

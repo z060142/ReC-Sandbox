@@ -336,6 +336,10 @@ AllocateConstIntCVar(CRendererCVars, CV_r_AntialiasingModeEditor);
 int CRendererCVars::CV_r_MotionVectors;
 int CRendererCVars::CV_r_MotionBlur;
 int CRendererCVars::CV_r_MotionBlurQuality;
+int CRendererCVars::CV_r_MotionBlurMethod;
+int CRendererCVars::CV_r_MotionBlurDebug;
+int CRendererCVars::CV_r_MotionBlurPostFilter;
+int CRendererCVars::CV_r_MotionBlurHalfRes;
 int CRendererCVars::CV_r_MotionBlurGBufferVelocity;
 float CRendererCVars::CV_r_MotionBlurThreshold;
 int CRendererCVars::CV_r_MaxFrameLatency;
@@ -356,6 +360,7 @@ int CRendererCVars::CV_r_LensOverlays;
 float CRendererCVars::CV_r_MotionBlurShutterSpeed;
 float CRendererCVars::CV_r_MotionBlurCameraMotionScale;
 float CRendererCVars::CV_r_MotionBlurMaxViewDist;
+float CRendererCVars::CV_r_MotionBlurMaxLength;
 
 float CRendererCVars::CV_r_cloakLightScale;
 float CRendererCVars::CV_r_cloakTransitionLightScale;
@@ -483,12 +488,18 @@ int CRendererCVars::CV_r_SceneReferredExportCompression;
 int CRendererCVars::CV_r_SceneReferredExportCDL;
 int CRendererCVars::CV_r_SceneReferredExportCurves;
 float CRendererCVars::CV_r_SceneReferredExportFixedStep;
+int CRendererCVars::CV_r_SceneReferredExportSubFrames;
+int CRendererCVars::CV_r_SceneReferredExportPupil;
 int CRendererCVars::CV_r_ShaftAtmosphereCondition;
 float CRendererCVars::CV_r_ShaftAtmosphereRefLength;
 float CRendererCVars::CV_r_DofLensModelMaxCoC;
 float CRendererCVars::CV_r_DofLensModelSplatMaxCoC;
 int CRendererCVars::CV_r_DofLensModelDebug;
 float CRendererCVars::CV_r_DofLensModelJitter;
+int CRendererCVars::CV_r_DofGatherMethod;
+float CRendererCVars::CV_r_DofGatherMaxCoC;
+int CRendererCVars::CV_r_DofGatherFeatures;
+int CRendererCVars::CV_r_DofGatherDebug;
 
 //AllocateConstIntCVar(CRendererCVars, CV_r_measureoverdraw);
 AllocateConstIntCVar(CRendererCVars, CV_r_printmemoryleaks);
@@ -1702,8 +1713,12 @@ void CRendererCVars::InitCVars()
 	               "Adjusts smoothness of image under motion.\n");
 
 	DefineConstIntCVar3("r_AntialiasingModeEditor", CV_r_AntialiasingModeEditor, 1, VF_NULL,
-	                    "Sets antialiasing modes to editing mode (disables jitter on modes using camera jitter which can cause flickering of helper objects)\n"
-	                    "Usage: r_AntialiasingModeEditor [0/1]");
+	                    "Antialiasing mode of the editor, which ignores r_AntialiasingMode for the mode itself.\n"
+	                    "Usage: r_AntialiasingModeEditor [0-4]\n"
+	                    "0: none, 1: SMAA 1X (default; no camera jitter, which can make helper objects flicker),\n"
+	                    "2: SMAA 1TX, 3: SMAA 2TX, 4: TSAA.\n"
+	                    "The temporal history format and the texture mip bias still follow r_AntialiasingMode,\n"
+	                    "so for TSAA in the editor set both cvars to 4.");
 
 	REGISTER_CVAR3("r_MotionVectors", CV_r_MotionVectors, 1, VF_NULL,
 	               "Enables generation of motion vectors for dynamic objects\n");
@@ -1718,8 +1733,45 @@ void CRendererCVars::InitCVars()
 
 	REGISTER_CVAR3("r_MotionBlurQuality", CV_r_MotionBlurQuality, 1, VF_NULL,
 	               "Set motion blur sample count.\n"
-	               "Usage: r_MotionBlurQuality [0/1]\n"
-	               "0 - low quality, 1 - medium quality, 2 - high quality\n");
+	               "Usage: r_MotionBlurQuality [0/1/2]\n"
+	               "0 - low quality, 1 - medium quality, 2 - high quality\n"
+	               "Samples: 6 / 14 / 24 with r_MotionBlurMethod 0, 6 / 8 / 12 pairs per direction with method 1.\n");
+
+	REGISTER_CVAR3("r_MotionBlurMethod", CV_r_MotionBlurMethod, 0, VF_NULL,
+	               "Motion blur filter.\n"
+	               "Usage: r_MotionBlurMethod [0/1]\n"
+	               "0 - stock (default)\n"
+	               "1 - v2: lengths in pixels, 32 pixel tiles with a second direction, tiles that do not\n"
+	               "    move are skipped, foreground and background are accumulated apart with a depth\n"
+	               "    tolerance proportional to the depth. Reach is r_MotionBlurMaxLength;\n"
+	               "    r_MotionBlurCameraMotionScale does not apply.\n");
+
+	REGISTER_CVAR3("r_MotionBlurMaxLength", CV_r_MotionBlurMaxLength, 0.05f, VF_NULL,
+	               "Longest motion blur trail of r_MotionBlurMethod 1, as a fraction of the picture width.\n"
+	               "Default: 0.05 (96 pixels at 1920)");
+
+	REGISTER_CVAR3("r_MotionBlurPostFilter", CV_r_MotionBlurPostFilter, 1, VF_NULL,
+	               "Small filter after r_MotionBlurMethod 1 that removes the checkerboard of its two sample phases.\n"
+	               "Only mixes pixels that are both blurred; sharp pixels pass untouched.\n"
+	               "Default: 1");
+
+	REGISTER_CVAR3("r_MotionBlurHalfRes", CV_r_MotionBlurHalfRes, 0, VF_NULL,
+	               "r_MotionBlurMethod 1 filters long trails at half resolution.\n"
+	               "Only tiles whose trail reaches more than 16 pixels to either side; everything else,\n"
+	               "and every pixel that does not move itself, stays at full resolution.\n"
+	               "Default: 0");
+
+	REGISTER_CVAR3("r_MotionBlurDebug", CV_r_MotionBlurDebug, 0, VF_NULL,
+	               "Debug views of r_MotionBlurMethod 1.\n"
+	               "1 - tile class: green uniform, yellow one direction, red two directions, untouched = still;\n"
+	               "    tinted blue where r_MotionBlurHalfRes filters at half resolution\n"
+	               "2 - length of the primary (red) and the secondary (green) tile velocity\n"
+	               "3 - foreground opacity\n"
+	               "10 - test pattern: every pixel pans horizontally at the full length\n"
+	               "20 - test pattern: roll about the picture centre\n"
+	               "30 - test pattern: only what is nearer than 10 m pans (a moving object over a still background)\n"
+	               "40 - test pattern: only what is farther than 10 m pans (a tracked object over a moving background)\n"
+	               "A test pattern and a view add up: 21 is the tile classes of the roll.\n");
 
 	REGISTER_CVAR3("r_MotionBlurGBufferVelocity", CV_r_MotionBlurGBufferVelocity, 1, VF_NULL,
 	               "Pack velocity output in g-buffer.\n"
@@ -1876,6 +1928,32 @@ void CRendererCVars::InitCVars()
 	               "point far out of focus therefore shows the gather's clipped halo plus a larger, "
 	               "fainter exact disc; if that reads wrong, lower this or raise "
 	               "r_DepthOfFieldLensModelMaxCoC. Default 256 (the stock path is fixed at 64).");
+	REGISTER_CVAR3("r_DepthOfFieldGatherMethod", CV_r_DofGatherMethod, 0, VF_NULL,
+	               "First gather of the lens model depth of field.\n"
+	               "Usage: r_DepthOfFieldGatherMethod [0/1]\n"
+	               "0: the 11x11 grid kernel (default)\n"
+	               "1: v2. Tiles in focus are copied and tiles without foreground skip the near loop, the taps are "
+	               "rings that read coarser levels of the layers for a large disc, blurred background shows around a "
+	               "less blurred surface, and what lies behind a blurred foreground is filled in. "
+	               "The Cinematic Camera switches it on with Lens Model DOF.\n");
+	REGISTER_CVAR3("r_DepthOfFieldGatherMaxCoC", CV_r_DofGatherMaxCoC, 16.0f, VF_NULL,
+	               "Largest circle of confusion the gather of r_DepthOfFieldGatherMethod 1 reaches, in gather units "
+	               "(~4 px of disc radius per unit at 1080p). Never below r_DepthOfFieldLensModelMaxCoC, at most 32.\n");
+	REGISTER_CVAR3("r_DepthOfFieldGatherFeatures", CV_r_DofGatherFeatures, 31, VF_NULL,
+	               "Parts of r_DepthOfFieldGatherMethod 1, as a sum, for comparing them one at a time.\n"
+	               "1: tile classes (copy tiles in focus)\n"
+	               "2: coarser levels of the layers for large discs\n"
+	               "4: blurred background around a less blurred surface\n"
+	               "8: fill behind a blurred foreground\n"
+	               "16: full resolution kernel for discs under a pixel and a half\n"
+	               "32: 49 taps instead of 121 in tiles whose background is evenly blurred (needs 1 and 2)\n"
+	               "Default 31 (all but 32).\n");
+	REGISTER_CVAR3("r_DepthOfFieldGatherDebug", CV_r_DofGatherDebug, 0, VF_NULL,
+	               "Debug view of r_DepthOfFieldGatherMethod 1.\n"
+	               "1: tile classes. Grey: in focus, copied. Blue: foreground. Green: background. "
+	               "Red is added where the far circles of a tile differ.\n"
+	               "2: what the tile holds, as a share of the reach cap. Red: largest near circle, "
+	               "green: largest far circle, blue: smallest far circle.\n");
 	REGISTER_CVAR3("r_DepthOfFieldLensModelJitter", CV_r_DofLensModelJitter, 1.0f, VF_NULL,
 	               "How far the lens-model gather is allowed to offset each of its 121 taps inside "
 	               "its own cell, as a fraction of the largest offset that still keeps the tap in "
@@ -2072,6 +2150,39 @@ void CRendererCVars::InitCVars()
 	               "and N frames is not N/fps seconds. An EXR sequence is a timed artefact or it "
 	               "cannot be conformed. 0 = do not touch t_FixedStep (and accept that the result "
 	               "has no cadence). Default 0.0333 = 30 fps.");
+	REGISTER_CVAR3("r_SceneReferredExportSubFrames", CV_r_SceneReferredExportSubFrames, 1, VF_NULL,
+	               "How many renders rec_CaptureEXR averages into one file of a SEQUENCE. "
+	               "1 (default) = one render per file, as before sub-frames existed.\n"
+	               "With N > 1 every output frame is N renders, spread evenly over the time the "
+	               "camera shutter is open, averaged in linear ACEScg before bloom, the glare "
+	               "family and the tone map run once on the average. Motion blur becomes an "
+	               "integral over the shutter, and because every render is shifted by a different "
+	               "sub-pixel offset the file is anti-aliased as well. A file costs N + 3 renders "
+	               "(three are run-in after the closed part of the shutter and are not summed); "
+	               "nothing changes outside a capture.\n"
+	               "The shutter is the Cinematic Camera's (else 1 / r_MotionBlurShutterSpeed), the "
+	               "frame is r_SceneReferredExportFixedStep, which must not be 0, and a shutter "
+	               "longer than the frame is refused. Time advances by shutter / N between the "
+	               "renders of one frame and by the rest of the frame before the next one, in "
+	               "whole steps of physics time (p_time_granularity, 0.1 ms), none shorter than 0.2 ms - which limits N to "
+	               "shutter / 0.2 ms, 100 at 1/50 s. While it runs t_FixedStep changes every "
+	               "frame, t_Smoothing and sys_physics_enable_MT are held at 0; all three are put back "
+	               "when the capture stops. Latched when the capture starts; single frames "
+	               "(rec_CaptureEXRFrame) ignore it. 16 is a reasonable start.");
+	REGISTER_CVAR3("r_SceneReferredExportPupil", CV_r_SceneReferredExportPupil, 0, VF_NULL,
+	               "Depth of field of a sub-frame EXR capture by sampling the aperture. 0 (default) = "
+	               "every render keeps the post-process depth of field. 1 = each of the N renders of "
+	               "r_SceneReferredExportSubFrames is taken through its own point of the aperture: the "
+	               "camera moves inside the lens opening and the picture is sheared so that the focus "
+	               "plane stays put. The average is then a real integral over the lens - what is behind a "
+	               "blurred foreground is seen, and the blur is not limited by the gather's reach.\n"
+	               "Needs the Cinematic Camera's Lens Model depth of field (focal length, aperture and "
+	               "focus come from it; the points follow its iris polygon or shape mask, and its cat-eye "
+	               "clipping is applied per render). Each render keeps a depth of field of 1 / sqrt(N) of "
+	               "the size, which closes the gaps between the N copies. Coma, astigmatism, spherical "
+	               "and axial chromatic aberration and field curvature are not sampled and are off in "
+	               "such a capture. Use 64 renders or more for a large blur. Latched when the capture "
+	               "starts; does nothing without sub-frames.");
 	REGISTER_CVAR3("r_ShaftAtmosphereCondition", CV_r_ShaftAtmosphereCondition, 1, VF_NULL,
 	               "The ATMOSPHERIC CONDITION on the screen-space sun shafts, on the scene-referred "
 	               "path only (decisions/s8-sun-shafts-condition.md, approach A). Crepuscular rays "
@@ -3781,11 +3892,13 @@ void CRendererCVars::InitCVars()
 	                 "tagged is r_SceneReferredExportEncoding, and how hard it is squeezed is "
 	                 "r_SceneReferredExportCompression; all three are latched when the capture "
 	                 "starts. The sequence forces t_FixedStep (r_SceneReferredExportFixedStep) and "
-	                 "freezes the lens model's jitter phase, and puts both back when it stops.\n"
+	                 "freezes the lens model's jitter phase, and puts both back when it stops. "
+	                 "r_SceneReferredExportSubFrames averages several renders into each file.\n"
 	                 "It writes NOTHING unless the Cinematic Camera's Scene Referred path is "
-	                 "actually running - there is no pre-ODT buffer otherwise. If the disk or the "
-	                 "GPU falls behind, the capture stops and says so rather than dropping a "
-	                 "frame: a hole in a sequence is invisible until someone tries to conform it.");
+	                 "actually running - there is no pre-ODT buffer otherwise. A sequence waits "
+	                 "for a disk that falls behind; if the GPU readback falls behind, the capture "
+	                 "stops and says so rather than dropping a frame: a hole in a sequence is "
+	                 "invisible until someone tries to conform it.");
 	REGISTER_COMMAND("rec_CaptureEXRStop", &Cmd_CaptureEXRStop, VF_NULL,
 	                 "Stop the EXR capture started by rec_CaptureEXR and restore t_FixedStep and "
 	                 "the lens jitter mode. The frames still in flight are finished off, not "

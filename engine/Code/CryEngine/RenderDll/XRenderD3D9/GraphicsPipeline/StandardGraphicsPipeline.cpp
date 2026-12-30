@@ -311,6 +311,11 @@ void CStandardGraphicsPipeline::ExecuteHDRPostProcessing()
 	if (GetStage<CSnowStage>()->IsStageActive(m_renderingFlags))
 		GetStage<CSnowStage>()->Execute();
 
+	// The EXR capture's sub-frame sum (MotionBlurDofSpec.md P4). Here and nowhere else: after
+	// the last pass that belongs to one instant of time, and ahead of the first one that should
+	// only ever see the finished exposure. A single branch unless a sub-frame capture is armed.
+	GetStage<CToneMappingStage>()->ExecuteSubFrameAccumulation();
+
 	// Half resolution downsampling
 	if (GetStage<CAutoExposureStage>()->IsStageActive(m_renderingFlags) ||
 	    GetStage<CBloomStage>()->IsStageActive(m_renderingFlags) ||

@@ -34,6 +34,12 @@ public:
 	{
 		for (auto& pass : m_passTileMinCoC)
 			pass.SetGraphicsPipeline(&graphicsPipeline);
+
+		m_passV2Tile.SetGraphicsPipeline(&graphicsPipeline);
+		m_passV2TileDilate.SetGraphicsPipeline(&graphicsPipeline);
+		m_passV2Gather.SetGraphicsPipeline(&graphicsPipeline);
+		for (auto& pass : m_passV2Level)
+			pass.SetGraphicsPipeline(&graphicsPipeline);
 	}
 
 	bool IsStageActive(EShaderRenderingFlags flags) const final
@@ -230,6 +236,7 @@ private:
 	float              m_maskBound = 1.0f;          // pupil bounding radius in mask units (min(iris, 1))
 	float              m_maskFill = 1.0f;           // pupil fill fraction of the splat quad
 	float              m_maskRotation = 0.0f;       // mask rotation in radians, applied to the gather taps
+	std::vector<Vec2>  m_pupilPoints;               // scratch: the points handed to an EXR pupil capture
 	std::string        m_maskCDFTexName;
 
 	// Wave-optics glare kernel and the two per-frame scalars that scale it onto the sensor.
@@ -240,4 +247,18 @@ private:
 	float              m_fDiffractionSensorWidthMM = 36.0f;
 
 	bool m_bWroteHDRTarget = false;
+
+	// Gather v2 (r_DepthOfFieldGatherMethod 1)
+	CFullscreenPass      m_passV2Tile;
+	CFullscreenPass      m_passV2TileDilate;
+	CFullscreenPass      m_passV2Level[2];
+	CFullscreenPass      m_passV2Gather;
+	_smart_ptr<CTexture> m_pTexV2Tile[2];        //!< 8x8 blocks of the half resolution CoC: near max, far max, far min; as found and dilated
+	int                  m_v2TileWidth = 0;
+	int                  m_v2TileHeight = 0;
+	int                  m_v2TileGeneration = 0; //!< counts allocations, for the dirty keys of the passes
+
+	bool AcquireV2Tiles(int halfWidth, int halfHeight);
+	void ReleaseV2Tiles();
+	void BuildV2RingTaps(Vec4* pTaps, bool bMaskKernel, float blades, float shapeExponent, float rotation) const;
 };

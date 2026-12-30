@@ -1,0 +1,111 @@
+From 454d7b4bebcf725ffaf9717b7a6508293bd19a45 Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Thu, 31 Dec 2026 01:15:45 +0800
+Subject: [PATCH 325/329] feat: sprite particles leave a trail with motion blur
+ v2
+
+The post process only knows the opaque surface behind a sprite. With
+r_MotionBlurMethod 1 a sprite is drawn as what it swept during the frame:
+stretched back along its own velocity and as much more transparent as it
+became larger.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../Features/FeatureRenderSprites.cpp         | 56 ++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/Code/CryEngine/Cry3DEngine/ParticleSystem/Features/FeatureRenderSprites.cpp b/Code/CryEngine/Cry3DEngine/ParticleSystem/Features/FeatureRenderSprites.cpp
+index 03a7386d..66a62575 100644
+--- a/Code/CryEngine/Cry3DEngine/ParticleSystem/Features/FeatureRenderSprites.cpp
++++ b/Code/CryEngine/Cry3DEngine/ParticleSystem/Features/FeatureRenderSprites.cpp
+@@ -460,6 +460,48 @@ void CFeatureRenderSprites::SortSprites(SSpritesContext& spritesContext)
+ 	memcpy(particleIds.data(), indices.data(), sizeof(uint32) * indices.size());
+ }
+ 
++// Motion blur of the sprites themselves. The post process only knows the opaque surface behind
++// a sprite, so a sprite that moves leaves no trail there. With the motion blur filter that
++// works per frame (r_MotionBlurMethod 1) a sprite is drawn as what it swept while the shutter
++// was open in this frame: stretched back along its own velocity, and as much more transparent
++// as it became larger. Shutter times longer than a frame are averaged by the renderer.
++// Returns the time to stretch over, 0 when off.
++static float GetSpriteMotionBlurTime()
++{
++	static ICVar* const pMotionBlur = gEnv->pConsole->GetCVar("r_MotionBlur");
++	static ICVar* const pMethod = gEnv->pConsole->GetCVar("r_MotionBlurMethod");
++	static ICVar* const pShutterSpeed = gEnv->pConsole->GetCVar("r_MotionBlurShutterSpeed");
++	if (!pMotionBlur || !pMethod || !pShutterSpeed || pMotionBlur->GetIVal() <= 0 || pMethod->GetIVal() != 1)
++		return 0.0f;
++
++	const float exposure = gEnv->pTimer->GetTimeScale() / max(pShutterSpeed->GetFVal(), 1e-6f);
++	return max(min(exposure, gEnv->pTimer->GetFrameTime()), 0.0f);
++}
++
++// Returns what the opacity is to be multiplied by
++ILINE float StretchSpriteAlongMotion(SParticleAxes& axes, Vec3& position, const Vec3& motion)
++{
++	// What of the movement lies in the plane of the sprite
++	const Vec3 normal = (axes.xAxis ^ axes.yAxis).GetNormalizedSafe(Vec3(0, 0, 1));
++	const Vec3 inPlane = motion - normal * (normal | motion);
++	const float length = inPlane.GetLength();
++	if (length < 1e-5f)
++		return 1.0f;
++
++	// Half extent of the sprite along the movement, and how much longer it gets. The limit
++	// keeps a sprite that crosses the screen in a frame from filling it.
++	const Vec3 dir = inPlane / length;
++	const float x = axes.xAxis | dir;
++	const float y = axes.yAxis | dir;
++	const float halfExtent = max(fabsf(x) + fabsf(y), 1e-5f);
++	const float stretch = min(1.0f + length / (2.0f * halfExtent), 32.0f);
++
++	axes.xAxis += dir * (x * (stretch - 1.0f));
++	axes.yAxis += dir * (y * (stretch - 1.0f));
++	position -= dir * (halfExtent * (stretch - 1.0f));
++	return 1.0f / stretch;
++}
++
+ class CSpriteFacingModeScreen
+ {
+ public:
+@@ -628,6 +670,10 @@ void CFeatureRenderSprites::WriteToGPUMem(const SSpritesContext& spritesContext,
+ 	const bool hasAbsFrameRate = params.m_textureAnimation.HasAbsoluteFrameRate();
+ 	const bool hasOffset = (m_offset != Vec2(ZERO)) || (m_cameraOffset != 0.0f);
+ 
++	const float motionBlurTime = container.HasData(EPVF_Velocity) ? GetSpriteMotionBlurTime() : 0.0f;
++	const bool hasMotionBlur = motionBlurTime > 0.0f;
++	const IVec3Stream velocities = container.GetIVec3Stream(EPVF_Velocity);
++
+ 	const uint spritesPerChunk = vertexChunckSize / sizeof(SParticleAxes);
+ 	const uint numChunks = ((numSprites + spritesPerChunk - 1) / spritesPerChunk);
+ 	CWriteCombinedBuffer<Vec3, vertexBufferSize, spritesPerChunk * sizeof(Vec3)> wcPositions(pRenderVertices->aPositions);
+@@ -658,11 +704,15 @@ void CFeatureRenderSprites::WriteToGPUMem(const SSpritesContext& spritesContext,
+ 			axes.xAxis *= m_aspectRatio * flipU;
+ 			axes.yAxis *= flipV;
+ 
+-			wcAxes.Array().push_back(axes);
+-
+ 			Vec3 position = positions.Load(particleId);
+ 			if (hasOffset)
+ 				position += axes.xAxis * m_offset.x - axes.yAxis * m_offset.y + cameraOffset;
++
++			float alphaScale = 1.0f;
++			if (hasMotionBlur)
++				alphaScale = StretchSpriteAlongMotion(axes, position, velocities.Load(particleId) * motionBlurTime);
++
++			wcAxes.Array().push_back(axes);
+ 			wcPositions.Array().push_back(position);
+ 
+ 			SParticleColorST colorST = colorSTDefault;
+@@ -683,7 +733,7 @@ void CFeatureRenderSprites::WriteToGPUMem(const SSpritesContext& spritesContext,
+ 
+ 			if (hasColors)
+ 				colorST.color = colors.Load(particleId);
+-			colorST.color.a = FloatToUFrac8Saturate(spriteAlphas[particleId]);
++			colorST.color.a = FloatToUFrac8Saturate(spriteAlphas[particleId] * alphaScale);
+ 
+  			wcColorSTs.Array().push_back(colorST);
+ 		}
+-- 
+2.47.1.windows.1
+

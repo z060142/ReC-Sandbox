@@ -103,6 +103,19 @@ behaviour is unchanged at `r_ssdoMethod 0`. The wide depth frustums sit next to 
 shadow maps (`e_LPVRsm` 6, `e_WideDepth` 7). The measurement tools of that repository are under
 `engine/Tools/SSDOEval`.
 
+### Better Motion Blur and depth of field gather v2
+
+A second motion blur filter ([Better Motion Blur](https://github.com/z060142/Better-Motion-Blur),
+`r_MotionBlurMethod 1`) and a second depth of field gather (`r_DepthOfFieldGatherMethod 1`), both
+beside the stock ones and switched on by the Cinematic Camera when it drives the effect. The
+motion blur works in pixels on 32 pixel tiles with two directions, keeps foreground and
+background apart by depth, lays the trail behind the object, averages the frames of a shutter
+time longer than a frame so that the trail follows the path that was taken, and stretches sprite
+particles along their own motion. The EXR capture can average sub-frames
+(`r_SceneReferredExportSubFrames`) and sample the lens pupil (`r_SceneReferredExportPupil`) for
+motion blur and depth of field that are integrated rather than filtered. All console variables
+are in `docs/ConsoleReference.md`.
+
 ### Terrain Plate
 
 An entity component (**Geometry → Terrain Plate**) that turns a heightmap (`.r16`, `.raw`, `.pgm`,

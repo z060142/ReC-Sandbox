@@ -1,0 +1,4059 @@
+From e02d8b3c09b9473ef2e64da05dd085ddbd326cca Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Fri, 25 Dec 2026 02:16:02 +0800
+Subject: [PATCH 314/329] feat: motion blur v2, DOF gather v2 and EXR sub-frame
+ capture
+
+Work from MotionBlurDofSpec phases P1-P4. Every new path sits behind a
+cvar whose default keeps the stock result.
+
+- P1: low-risk fixes to the stock motion blur and depth of field passes
+- P2: motion blur v2 (r_MotionBlurMethod)
+- P3: depth of field gather v2 for the Lens Model
+- P4: EXR capture sums N sub-frames across the shutter
+  (r_SceneReferredExportSubFrames); with r_SceneReferredExportPupil each
+  sub-frame also renders from another point of the aperture, so depth of
+  field comes from the integration instead of the post gather
+- Capture holds t_Smoothing and sys_physics_enable_MT at 0 and restores
+  them; the shortest sub-frame step is 0.2 ms
+- Console reference and export docs updated
+
+Checked in GameLauncher on D3D11 only; D3D12 builds. Not checked in
+Sandbox.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../CryEngine/RenderDll/Common/RenderView.cpp |  12 +
+ Code/CryEngine/RenderDll/Common/Renderer.cpp  |   6 +
+ .../RenderDll/Common/RendererCVars.cpp        | 113 +++-
+ .../RenderDll/Common/RendererCVars.h          |  10 +
+ .../GraphicsPipeline/DepthOfField.cpp         | 341 +++++++++-
+ .../GraphicsPipeline/DepthOfField.h           |  21 +
+ .../GraphicsPipeline/MotionBlur.cpp           | 268 ++++++++
+ .../XRenderD3D9/GraphicsPipeline/MotionBlur.h |  27 +-
+ .../XRenderD3D9/GraphicsPipeline/PostAA.cpp   |  13 +
+ .../GraphicsPipeline/SceneReferredExport.cpp  | 638 +++++++++++++++++-
+ .../GraphicsPipeline/SceneReferredExport.h    | 233 ++++++-
+ .../StandardGraphicsPipeline.cpp              |   5 +
+ .../GraphicsPipeline/ToneMapping.cpp          |  79 +++
+ .../GraphicsPipeline/ToneMapping.h            |  21 +-
+ .../Module/CinematicCameraComponent.cpp       |  68 ++
+ .../Module/CinematicCameraComponent.h         |  17 +-
+ .../CinematicCamera/SceneReferredResearch.md  |  30 +-
+ .../CinematicCamera/SceneReferredSpec.md      |   7 +-
+ .../CinematicCamera/docs/ConsoleReference.md  | 184 ++++-
+ .../docs/SceneReferredExport.md               |  18 +
+ .../Shaders/HWScripts/CryFX/DepthOfField.cfx  | 479 ++++++++++++-
+ .../HWScripts/CryFX/HDRPostProcess.cfx        |  72 ++
+ Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx | 575 +++++++++++++++-
+ 23 files changed, 3166 insertions(+), 71 deletions(-)
+
+diff --git a/Code/CryEngine/RenderDll/Common/RenderView.cpp b/Code/CryEngine/RenderDll/Common/RenderView.cpp
+index f2fe4702..efca0da5 100644
+--- a/Code/CryEngine/RenderDll/Common/RenderView.cpp
++++ b/Code/CryEngine/RenderDll/Common/RenderView.cpp
+@@ -6,6 +6,7 @@
+ #include "GraphicsPipeline/ShadowMap.h"
+ #include "GraphicsPipeline/ClipVolumes.h"
+ #include "GraphicsPipeline/SceneGBuffer.h"
++#include "GraphicsPipeline/SceneReferredExport.h"
+ #include "CompiledRenderObject.h"
+ #include "D3D_SVO.h"
+ 
+@@ -224,6 +225,10 @@ void CRenderView::SetCameras(const CCamera* pCameras, int cameraCount)
+ 
+ 		const CCamera& cam = pCameras[i];
+ 		m_camera[cam.GetEye()] = cam;
++
++		// An EXR capture that samples the pupil takes this frame through its own point of the lens
++		if (cameraCount == 1 && m_viewType == eViewType_Default)
++			CSceneReferredExport::Get().ApplyPupilSample(m_pGraphicsPipeline.get(), m_camera[cam.GetEye()]);
+ 	}
+ }
+ 
+@@ -237,6 +242,11 @@ void CRenderView::SetPreviousFrameCameras(const CCamera* pCameras, int cameraCou
+ 		CRY_ASSERT(pCameras[i].GetEye() == CCamera::eEye_Left || pCameras[i].GetEye() == CCamera::eEye_Right);
+ 		const CCamera& cam = pCameras[i];
+ 		m_previousCamera[cam.GetEye()] = cam;
++
++		// The same point of the lens as the current frame's camera, not the one the previous
++		// frame was drawn through: what the motion vectors measure is then time alone.
++		if (cameraCount == 1 && m_viewType == eViewType_Default)
++			CSceneReferredExport::Get().ApplyPupilSample(m_pGraphicsPipeline.get(), m_previousCamera[cam.GetEye()]);
+ 	}
+ }
+ 
+@@ -3008,7 +3018,9 @@ Matrix44 SRenderViewInfo::GetReprojection() const
+ 	const Matrix44A& matProj = unjitteredProjMatrix; // Use Projection matrix without the pixel shift
+ 	const Matrix44A& matView = viewMatrix;
+ 
++	// An EXR capture that samples the pupil has an off-centre frustum too, on purpose
+ 	CRY_ASSERT(gcpRendD3D->GetS3DRend().GetStereoMode() == EStereoMode::STEREO_MODE_DUAL_RENDERING
++	           || CSceneReferredExport::Get().IsPupilCapture()
+ 	           || (matProj.m20 == 0 && matProj.m21 == 0)); // Ensure jittering is removed from projection matrix
+ 
+ 	Matrix44_tpl<f64> matViewInv, matProjInv;
+diff --git a/Code/CryEngine/RenderDll/Common/Renderer.cpp b/Code/CryEngine/RenderDll/Common/Renderer.cpp
+index 0d31a646..7e5891ec 100644
+--- a/Code/CryEngine/RenderDll/Common/Renderer.cpp
++++ b/Code/CryEngine/RenderDll/Common/Renderer.cpp
+@@ -16,6 +16,7 @@
+ #include "Textures/TextureStreamPool.h"
+ #include "Textures/TextureCompiler.h"                 // CTextureCompiler
+ #include "GraphicsPipeline/ShadowMap.h"
++#include "GraphicsPipeline/SceneReferredExport.h"
+ 
+ #include "PostProcess/PostEffects.h"
+ #include "RendElements/CRELensOptics.h"
+@@ -5006,6 +5007,11 @@ void CRenderer::SyncMainWithRender()
+ 		}
+ 	}
+ 
++	// The EXR capture's sub-frame schedule: the one place where the main thread knows the time
++	// step of the frame it has just submitted and the render thread is not running. One branch
++	// when no sub-frame capture is armed.
++	CSceneReferredExport::Get().SyncSubFrames();
++
+ 	const uint numListeners = m_syncMainWithRenderListeners.size();
+ 	for (uint i = 0; i < numListeners; ++i)
+ 	{
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+index ce7b89a2..8a84a485 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.cpp
+@@ -336,6 +336,9 @@ AllocateConstIntCVar(CRendererCVars, CV_r_AntialiasingModeEditor);
+ int CRendererCVars::CV_r_MotionVectors;
+ int CRendererCVars::CV_r_MotionBlur;
+ int CRendererCVars::CV_r_MotionBlurQuality;
++int CRendererCVars::CV_r_MotionBlurMethod;
++int CRendererCVars::CV_r_MotionBlurDebug;
++int CRendererCVars::CV_r_MotionBlurPostFilter;
+ int CRendererCVars::CV_r_MotionBlurGBufferVelocity;
+ float CRendererCVars::CV_r_MotionBlurThreshold;
+ int CRendererCVars::CV_r_MaxFrameLatency;
+@@ -356,6 +359,7 @@ int CRendererCVars::CV_r_LensOverlays;
+ float CRendererCVars::CV_r_MotionBlurShutterSpeed;
+ float CRendererCVars::CV_r_MotionBlurCameraMotionScale;
+ float CRendererCVars::CV_r_MotionBlurMaxViewDist;
++float CRendererCVars::CV_r_MotionBlurMaxLength;
+ 
+ float CRendererCVars::CV_r_cloakLightScale;
+ float CRendererCVars::CV_r_cloakTransitionLightScale;
+@@ -483,12 +487,18 @@ int CRendererCVars::CV_r_SceneReferredExportCompression;
+ int CRendererCVars::CV_r_SceneReferredExportCDL;
+ int CRendererCVars::CV_r_SceneReferredExportCurves;
+ float CRendererCVars::CV_r_SceneReferredExportFixedStep;
++int CRendererCVars::CV_r_SceneReferredExportSubFrames;
++int CRendererCVars::CV_r_SceneReferredExportPupil;
+ int CRendererCVars::CV_r_ShaftAtmosphereCondition;
+ float CRendererCVars::CV_r_ShaftAtmosphereRefLength;
+ float CRendererCVars::CV_r_DofLensModelMaxCoC;
+ float CRendererCVars::CV_r_DofLensModelSplatMaxCoC;
+ int CRendererCVars::CV_r_DofLensModelDebug;
+ float CRendererCVars::CV_r_DofLensModelJitter;
++int CRendererCVars::CV_r_DofGatherMethod;
++float CRendererCVars::CV_r_DofGatherMaxCoC;
++int CRendererCVars::CV_r_DofGatherFeatures;
++int CRendererCVars::CV_r_DofGatherDebug;
+ 
+ //AllocateConstIntCVar(CRendererCVars, CV_r_measureoverdraw);
+ AllocateConstIntCVar(CRendererCVars, CV_r_printmemoryleaks);
+@@ -1702,8 +1712,12 @@ void CRendererCVars::InitCVars()
+ 	               "Adjusts smoothness of image under motion.\n");
+ 
+ 	DefineConstIntCVar3("r_AntialiasingModeEditor", CV_r_AntialiasingModeEditor, 1, VF_NULL,
+-	                    "Sets antialiasing modes to editing mode (disables jitter on modes using camera jitter which can cause flickering of helper objects)\n"
+-	                    "Usage: r_AntialiasingModeEditor [0/1]");
++	                    "Antialiasing mode of the editor, which ignores r_AntialiasingMode for the mode itself.\n"
++	                    "Usage: r_AntialiasingModeEditor [0-4]\n"
++	                    "0: none, 1: SMAA 1X (default; no camera jitter, which can make helper objects flicker),\n"
++	                    "2: SMAA 1TX, 3: SMAA 2TX, 4: TSAA.\n"
++	                    "The temporal history format and the texture mip bias still follow r_AntialiasingMode,\n"
++	                    "so for TSAA in the editor set both cvars to 4.");
+ 
+ 	REGISTER_CVAR3("r_MotionVectors", CV_r_MotionVectors, 1, VF_NULL,
+ 	               "Enables generation of motion vectors for dynamic objects\n");
+@@ -1718,8 +1732,38 @@ void CRendererCVars::InitCVars()
+ 
+ 	REGISTER_CVAR3("r_MotionBlurQuality", CV_r_MotionBlurQuality, 1, VF_NULL,
+ 	               "Set motion blur sample count.\n"
+-	               "Usage: r_MotionBlurQuality [0/1]\n"
+-	               "0 - low quality, 1 - medium quality, 2 - high quality\n");
++	               "Usage: r_MotionBlurQuality [0/1/2]\n"
++	               "0 - low quality, 1 - medium quality, 2 - high quality\n"
++	               "Samples: 6 / 14 / 24 with r_MotionBlurMethod 0, 6 / 8 / 12 pairs per direction with method 1.\n");
++
++	REGISTER_CVAR3("r_MotionBlurMethod", CV_r_MotionBlurMethod, 0, VF_NULL,
++	               "Motion blur filter.\n"
++	               "Usage: r_MotionBlurMethod [0/1]\n"
++	               "0 - stock (default)\n"
++	               "1 - v2: lengths in pixels, 32 pixel tiles with a second direction, tiles that do not\n"
++	               "    move are skipped, foreground and background are accumulated apart with a depth\n"
++	               "    tolerance proportional to the depth. Reach is r_MotionBlurMaxLength;\n"
++	               "    r_MotionBlurCameraMotionScale does not apply.\n");
++
++	REGISTER_CVAR3("r_MotionBlurMaxLength", CV_r_MotionBlurMaxLength, 0.05f, VF_NULL,
++	               "Longest motion blur trail of r_MotionBlurMethod 1, as a fraction of the picture width.\n"
++	               "Default: 0.05 (96 pixels at 1920)");
++
++	REGISTER_CVAR3("r_MotionBlurPostFilter", CV_r_MotionBlurPostFilter, 1, VF_NULL,
++	               "Small filter after r_MotionBlurMethod 1 that removes the checkerboard of its two sample phases.\n"
++	               "Only mixes pixels that are both blurred; sharp pixels pass untouched.\n"
++	               "Default: 1");
++
++	REGISTER_CVAR3("r_MotionBlurDebug", CV_r_MotionBlurDebug, 0, VF_NULL,
++	               "Debug views of r_MotionBlurMethod 1.\n"
++	               "1 - tile class: green uniform, yellow one direction, red two directions, untouched = still\n"
++	               "2 - length of the primary (red) and the secondary (green) tile velocity\n"
++	               "3 - foreground opacity\n"
++	               "10 - test pattern: every pixel pans horizontally at the full length\n"
++	               "20 - test pattern: roll about the picture centre\n"
++	               "30 - test pattern: only what is nearer than 10 m pans (a moving object over a still background)\n"
++	               "40 - test pattern: only what is farther than 10 m pans (a tracked object over a moving background)\n"
++	               "A test pattern and a view add up: 21 is the tile classes of the roll.\n");
+ 
+ 	REGISTER_CVAR3("r_MotionBlurGBufferVelocity", CV_r_MotionBlurGBufferVelocity, 1, VF_NULL,
+ 	               "Pack velocity output in g-buffer.\n"
+@@ -1876,6 +1920,31 @@ void CRendererCVars::InitCVars()
+ 	               "point far out of focus therefore shows the gather's clipped halo plus a larger, "
+ 	               "fainter exact disc; if that reads wrong, lower this or raise "
+ 	               "r_DepthOfFieldLensModelMaxCoC. Default 256 (the stock path is fixed at 64).");
++	REGISTER_CVAR3("r_DepthOfFieldGatherMethod", CV_r_DofGatherMethod, 0, VF_NULL,
++	               "First gather of the lens model depth of field.\n"
++	               "Usage: r_DepthOfFieldGatherMethod [0/1]\n"
++	               "0: the 11x11 grid kernel (default)\n"
++	               "1: v2. Tiles in focus are copied and tiles without foreground skip the near loop, the taps are "
++	               "rings that read coarser levels of the layers for a large disc, blurred background shows around a "
++	               "less blurred surface, and what lies behind a blurred foreground is filled in. "
++	               "The Cinematic Camera switches it on with Lens Model DOF.\n");
++	REGISTER_CVAR3("r_DepthOfFieldGatherMaxCoC", CV_r_DofGatherMaxCoC, 16.0f, VF_NULL,
++	               "Largest circle of confusion the gather of r_DepthOfFieldGatherMethod 1 reaches, in gather units "
++	               "(~4 px of disc radius per unit at 1080p). Never below r_DepthOfFieldLensModelMaxCoC, at most 32.\n");
++	REGISTER_CVAR3("r_DepthOfFieldGatherFeatures", CV_r_DofGatherFeatures, 31, VF_NULL,
++	               "Parts of r_DepthOfFieldGatherMethod 1, as a sum, for comparing them one at a time.\n"
++	               "1: tile classes (copy tiles in focus)\n"
++	               "2: coarser levels of the layers for large discs\n"
++	               "4: blurred background around a less blurred surface\n"
++	               "8: fill behind a blurred foreground\n"
++	               "16: full resolution kernel for discs under a pixel and a half\n"
++	               "Default 31 (all).\n");
++	REGISTER_CVAR3("r_DepthOfFieldGatherDebug", CV_r_DofGatherDebug, 0, VF_NULL,
++	               "Debug view of r_DepthOfFieldGatherMethod 1.\n"
++	               "1: tile classes. Grey: in focus, copied. Blue: foreground. Green: background. "
++	               "Red is added where the far circles of a tile differ.\n"
++	               "2: what the tile holds, as a share of the reach cap. Red: largest near circle, "
++	               "green: largest far circle, blue: smallest far circle.\n");
+ 	REGISTER_CVAR3("r_DepthOfFieldLensModelJitter", CV_r_DofLensModelJitter, 1.0f, VF_NULL,
+ 	               "How far the lens-model gather is allowed to offset each of its 121 taps inside "
+ 	               "its own cell, as a fraction of the largest offset that still keeps the tap in "
+@@ -2072,6 +2141,39 @@ void CRendererCVars::InitCVars()
+ 	               "and N frames is not N/fps seconds. An EXR sequence is a timed artefact or it "
+ 	               "cannot be conformed. 0 = do not touch t_FixedStep (and accept that the result "
+ 	               "has no cadence). Default 0.0333 = 30 fps.");
++	REGISTER_CVAR3("r_SceneReferredExportSubFrames", CV_r_SceneReferredExportSubFrames, 1, VF_NULL,
++	               "How many renders rec_CaptureEXR averages into one file of a SEQUENCE. "
++	               "1 (default) = one render per file, as before sub-frames existed.\n"
++	               "With N > 1 every output frame is N renders, spread evenly over the time the "
++	               "camera shutter is open, averaged in linear ACEScg before bloom, the glare "
++	               "family and the tone map run once on the average. Motion blur becomes an "
++	               "integral over the shutter, and because every render is shifted by a different "
++	               "sub-pixel offset the file is anti-aliased as well. A file costs N + 3 renders "
++	               "(three are run-in after the closed part of the shutter and are not summed); "
++	               "nothing changes outside a capture.\n"
++	               "The shutter is the Cinematic Camera's (else 1 / r_MotionBlurShutterSpeed), the "
++	               "frame is r_SceneReferredExportFixedStep, which must not be 0, and a shutter "
++	               "longer than the frame is refused. Time advances by shutter / N between the "
++	               "renders of one frame and by the rest of the frame before the next one, in "
++	               "whole steps of physics time (p_time_granularity, 0.1 ms), none shorter than 0.2 ms - which limits N to "
++	               "shutter / 0.2 ms, 100 at 1/50 s. While it runs t_FixedStep changes every "
++	               "frame, t_Smoothing and sys_physics_enable_MT are held at 0; all three are put back "
++	               "when the capture stops. Latched when the capture starts; single frames "
++	               "(rec_CaptureEXRFrame) ignore it. 16 is a reasonable start.");
++	REGISTER_CVAR3("r_SceneReferredExportPupil", CV_r_SceneReferredExportPupil, 0, VF_NULL,
++	               "Depth of field of a sub-frame EXR capture by sampling the aperture. 0 (default) = "
++	               "every render keeps the post-process depth of field. 1 = each of the N renders of "
++	               "r_SceneReferredExportSubFrames is taken through its own point of the aperture: the "
++	               "camera moves inside the lens opening and the picture is sheared so that the focus "
++	               "plane stays put. The average is then a real integral over the lens - what is behind a "
++	               "blurred foreground is seen, and the blur is not limited by the gather's reach.\n"
++	               "Needs the Cinematic Camera's Lens Model depth of field (focal length, aperture and "
++	               "focus come from it; the points follow its iris polygon or shape mask, and its cat-eye "
++	               "clipping is applied per render). Each render keeps a depth of field of 1 / sqrt(N) of "
++	               "the size, which closes the gaps between the N copies. Coma, astigmatism, spherical "
++	               "and axial chromatic aberration and field curvature are not sampled and are off in "
++	               "such a capture. Use 64 renders or more for a large blur. Latched when the capture "
++	               "starts; does nothing without sub-frames.");
+ 	REGISTER_CVAR3("r_ShaftAtmosphereCondition", CV_r_ShaftAtmosphereCondition, 1, VF_NULL,
+ 	               "The ATMOSPHERIC CONDITION on the screen-space sun shafts, on the scene-referred "
+ 	               "path only (decisions/s8-sun-shafts-condition.md, approach A). Crepuscular rays "
+@@ -3781,7 +3883,8 @@ void CRendererCVars::InitCVars()
+ 	                 "tagged is r_SceneReferredExportEncoding, and how hard it is squeezed is "
+ 	                 "r_SceneReferredExportCompression; all three are latched when the capture "
+ 	                 "starts. The sequence forces t_FixedStep (r_SceneReferredExportFixedStep) and "
+-	                 "freezes the lens model's jitter phase, and puts both back when it stops.\n"
++	                 "freezes the lens model's jitter phase, and puts both back when it stops. "
++	                 "r_SceneReferredExportSubFrames averages several renders into each file.\n"
+ 	                 "It writes NOTHING unless the Cinematic Camera's Scene Referred path is "
+ 	                 "actually running - there is no pre-ODT buffer otherwise. If the disk or the "
+ 	                 "GPU falls behind, the capture stops and says so rather than dropping a "
+diff --git a/Code/CryEngine/RenderDll/Common/RendererCVars.h b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+index cb7dc082..d8a6b046 100644
+--- a/Code/CryEngine/RenderDll/Common/RendererCVars.h
++++ b/Code/CryEngine/RenderDll/Common/RendererCVars.h
+@@ -102,6 +102,9 @@ public:
+ 	static int CV_r_MotionVectors;
+ 	static int   CV_r_MotionBlur;
+ 	static int   CV_r_MotionBlurQuality;
++	static int   CV_r_MotionBlurMethod;
++	static int   CV_r_MotionBlurDebug;
++	static int   CV_r_MotionBlurPostFilter;
+ 	static int   CV_r_MotionBlurGBufferVelocity;
+ 	static float CV_r_MotionBlurThreshold;
+ 	static int   CV_r_MaxFrameLatency;
+@@ -423,6 +426,10 @@ public:
+ 	static float CV_r_DofLensModelSplatMaxCoC;
+ 	static int   CV_r_DofLensModelDebug;
+ 	static float CV_r_DofLensModelJitter;
++	static int   CV_r_DofGatherMethod;
++	static float CV_r_DofGatherMaxCoC;
++	static int   CV_r_DofGatherFeatures;
++	static int   CV_r_DofGatherDebug;
+ 	static int   CV_r_SceneReferred;
+ 	static int   CV_r_SceneReferredDebug;
+ 	static int   CV_r_SceneReferredStage;
+@@ -438,6 +445,8 @@ public:
+ 	static int   CV_r_SceneReferredExportCDL;
+ 	static int   CV_r_SceneReferredExportCurves;
+ 	static float CV_r_SceneReferredExportFixedStep;
++	static int   CV_r_SceneReferredExportSubFrames;
++	static int   CV_r_SceneReferredExportPupil;
+ 	static int   CV_r_ShaftAtmosphereCondition;
+ 	static float CV_r_ShaftAtmosphereRefLength;
+ 	DeclareStaticConstIntCVar(CV_r_nohwgamma, 2);
+@@ -583,6 +592,7 @@ public:
+ 	static float CV_r_MotionBlurShutterSpeed;
+ 	static float CV_r_MotionBlurCameraMotionScale;
+ 	static float CV_r_MotionBlurMaxViewDist;
++	static float CV_r_MotionBlurMaxLength;
+ 	static float CV_r_cloakLightScale;
+ 	static float CV_r_cloakTransitionLightScale;
+ 	static float CV_r_cloakFadeLightScale;
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.cpp
+index 71966218..79957f32 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.cpp
+@@ -3,9 +3,13 @@
+ #include "StdAfx.h"
+ #include "DepthOfField.h"
+ #include "D3DPostProcess.h"
++#include "SceneReferredExport.h"
+ 
+ #include <algorithm>
+ 
++// Gather v2: the tile size has to match DOFV2_TILE in DepthOfField.cfx
++static const int kDofV2TileSize = 8;
++
+ float NGon_Rad(float theta, float n)
+ {
+ 	return cosf(PI / n) / cosf(theta - (2 * PI / n) * floorf((n * theta + PI) / (2 * PI)));
+@@ -378,6 +382,34 @@ void CDepthOfFieldStage::Execute()
+ 
+ 	PROFILE_LABEL_SCOPE("DOF");
+ 
++	// An EXR capture that samples the pupil (MotionBlurDofSpec.md 7.4). The render in progress was
++	// taken through one point of the aperture, so the lens itself is in the average of the renders
++	// and what this stage adds is only the small disc that point stands for. The pupil effects of
++	// the gather and the splat describe the WHOLE opening and would be applied to every small disc
++	// as if it were one: the barrel clip moves to the sum, which knows where on the opening each
++	// render was, and the flaws that are not sampled are left out.
++	CSceneReferredExport& pupilExporter = CSceneReferredExport::Get();
++	CSceneReferredExport::SPupilRender pupilRender;
++	const bool  bPupilRender = pupilExporter.GetPupilRender(m_graphicsPipeline, pupilRender);
++	const float fPupilResidual = bPupilRender ? pupilRender.fResidual : 1.0f;
++	// The lens as the user set it, for the capture: resolved before anything is switched off.
++	const Vec4  vPupilFieldFull = ResolveFieldPupil(dofParams.fCatEye, dofParams.fPupilScale, dofParams.fComa, dofParams.fAstigmatism);
++	if (bPupilRender)
++	{
++		if ((dofParams.fComa != 0.0f || dofParams.fAstigmatism != 0.0f || dofParams.fSphericalAberration != 0.0f ||
++		     dofParams.fAxialChromatic != 0.0f || dofParams.fFieldCurvature != 0.0f) && pupilExporter.ClaimPupilFlawNotice())
++		{
++			CryLogAlways("[EXR] pupil sampling: coma, astigmatism, spherical and axial chromatic aberration and "
++			             "field curvature are not sampled - they are off in this capture");
++		}
++		dofParams.fCatEye = 0.0f;
++		dofParams.fComa = 0.0f;
++		dofParams.fAstigmatism = 0.0f;
++		dofParams.fSphericalAberration = 0.0f;
++		dofParams.fAxialChromatic = 0.0f;
++		dofParams.fFieldCurvature = 0.0f;
++	}
++
+ 	CShader* pShader = CShaderMan::s_shPostDepthOfField; // s_shPostMotionBlur;
+ 
+ 	Vec4 vFocus = dofParams.vFocus;
+@@ -523,7 +555,12 @@ void CDepthOfFieldStage::Execute()
+ 	// shader keeps full precision. r_DepthOfFieldLensModelJitter 2 pins it to 0 (a frozen
+ 	// pattern, for telling tap structure apart from TAA ghosting).
+ 	const bool  bStaticJitter = (CRenderer::CV_r_DofLensModelJitter > 1.5f);
+-	const float fJitterFrame  = bStaticJitter ? 0.0f : (float)(SPostEffectsUtils::m_iFrameCounter & 1023);
++	// An EXR capture that averages several renders per frame steps the phase with the render and
++	// starts it again at every output frame: the pattern converges inside a frame and is the same
++	// in the next, which is what the frozen phase of a one-render capture is for.
++	const int   nExportPhase  = CSceneReferredExport::Get().GetSubFramePhase();
++	const float fJitterFrame  = (nExportPhase >= 0) ? (float)nExportPhase
++	                                                : (bStaticJitter ? 0.0f : (float)(SPostEffectsUtils::m_iFrameCounter & 1023));
+ 	// x = that cap; y is the tap jitter amplitude and is filled per gather pass (it scales with
+ 	// the tap spacing, which differs between the two iterations); z = the jitter's frame phase.
+ 	Vec4 vDofLensModel2(fLensPhysCapUnits, 0.0f, fJitterFrame, 0.0f);
+@@ -557,7 +594,8 @@ void CDepthOfFieldStage::Execute()
+ 		const float fSensorW = max(dofParams.fSensorWidthMM, 1.0f);
+ 
+ 		// 1000 turns the metres of f^2 / (d_f - f) into the millimetres the sensor is measured in.
+-		const float K = 0.5f * (f_m * f_m * 1000.0f) * fFrameW / (fNGeo * (d_f - f_m) * fSensorW * fUnitPx);
++		// A pupil capture's render keeps the disc of one point of the opening; 1 everywhere else.
++		const float K = 0.5f * (f_m * f_m * 1000.0f) * fFrameW / (fNGeo * (d_f - f_m) * fSensorW * fUnitPx) * fPupilResidual;
+ 
+ 		// The cap's sign is the debug flag: a kernel reach is positive by construction, so its
+ 		// sign is the one free bit in a constant that has no free lane left.
+@@ -652,6 +690,50 @@ void CDepthOfFieldStage::Execute()
+ 	const bool  bMaskKernel = bGatherMaskDomain && EnsureMaskKernelCDF(dofParams.pBokehShapeTex->GetName(), fIrisRadius);
+ 	m_maskRotation = dofParams.fMaskRotation;
+ 
++	// What a pupil capture needs from the lens, every frame it is armed: the size of the opening
++	// in the picture and N points spread over it - the Hammersley set through the same two
++	// mappings the gather taps come from, so the average of the renders has the outline the
++	// gather and the splat draw.
++	if (bLensModel)
++	{
++		const int nPupilPoints = pupilExporter.GetPupilPointCount(m_graphicsPipeline);
++		if (nPupilPoints > 0)
++		{
++			m_pupilPoints.resize(nPupilPoints);
++			for (int i = 0; i < nPupilPoints; ++i)
++			{
++				const float u = ((float)i + 0.5f) / (float)nPupilPoints;
++				const float v = RadicalInverse2((uint32)i);
++				Vec4 t(u, v, 0.0f, 0.0f);
++				const Vec4 vTap = bMaskKernel ? SampleMaskKernelTap(u, v) : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
++				m_pupilPoints[i] = Vec2(vTap.x, vTap.y);
++			}
++			// An iris is centred on the lens axis and a handful of points of it is not quite: move
++			// their centre of gravity there, or everything out of focus sits a pixel or two beside
++			// where the lens puts it. A mask keeps its own centre of gravity - it is part of its
++			// shape, and the gather's taps carry it too.
++			if (!bMaskKernel)
++			{
++				Vec2 vCentre(0.0f, 0.0f);
++				for (const Vec2& vPoint : m_pupilPoints)
++					vCentre += vPoint;
++				vCentre /= (float)nPupilPoints;
++				for (Vec2& vPoint : m_pupilPoints)
++					vPoint -= vCentre;
++			}
++
++			CSceneReferredExport::SLensPupil lens;
++			// K is the blur radius at infinity in gather units; the residual is taken out again,
++			// because the capture wants the lens and not what this render kept of it.
++			lens.fInfinityRadius = 2.0f * (vDofLensModel.x / fPupilResidual) * fUnitPx / fFrameW;
++			lens.fFocusDistance = vDofLensModel.y;
++			lens.fSqueeze = fSqueeze;
++			lens.fCatEyeOffset = vPupilFieldFull.x;
++			lens.fBarrel = vPupilFieldFull.y;
++			pupilExporter.PublishLensPupil(lens, m_pupilPoints.data(), nPupilPoints);
++		}
++	}
++
+ 	// Domain transitions were previously silent, which made mask-kernel dropouts (CDF
+ 	// fallback, texture unbinds, f-number crossing) look like timing bugs. One line per
+ 	// change, never per frame.
+@@ -788,6 +870,95 @@ void CDepthOfFieldStage::Execute()
+ 		}
+ 	}
+ 
++	// ---------------------------------------------------------------------------------------
++	// Gather v2 (r_DepthOfFieldGatherMethod 1): tiles of its own and two coarser levels of the
++	// colour layers. Lens model only. With the method at 0 none of this runs and every pass
++	// below gets the constants and textures it always got.
++	// ---------------------------------------------------------------------------------------
++	static CCryNameR dofV2ParamsName("vDofV2Params");
++	static CCryNameR dofV2TileName("vDofV2Tile");
++
++	CTexture* const pHalfCoC = m_graphicsPipelineResources.m_pTexSceneCoC[0];
++	const bool bGatherV2 = bLensModel && CRenderer::CV_r_DofGatherMethod == 1 &&
++	                       AcquireV2Tiles(pHalfCoC->GetWidth(), pHalfCoC->GetHeight());
++	const float fV2Cap = clamp_tpl(CRenderer::CV_r_DofGatherMaxCoC, fLensGatherCap, 32.0f);
++	const int nV2Features = bGatherV2 ? (CRenderer::CV_r_DofGatherFeatures & 31) : 0;
++	// x = half resolution pixels of disc radius per unit of circle of confusion
++	const Vec4 vDofV2Params(fUnitPx * 0.5f, fV2Cap, (float)nV2Features, bGatherV2 ? (float)CRenderer::CV_r_DofGatherDebug : 0.0f);
++	const Vec4 vDofV2TileLast((float)(m_v2TileWidth - 1), (float)(m_v2TileHeight - 1), 0.0f, 0.0f);
++
++	if (bGatherV2)
++	{
++		{
++			PROFILE_LABEL_SCOPE("GATHER V2 TILES");
++
++			// Astigmatism stretches the disc along one axis and coma pushes taps outwards
++			const float fReachScale = 1.0f + fabsf(vFieldPupil.w) + fabsf(vFieldPupil.z);
++			const int nDilate = clamp_tpl((int)ceilf(fV2Cap * vDofV2Params.x * fReachScale / (float)kDofV2TileSize) + 1, 1, 6);
++
++			if (m_passV2Tile.IsDirty(m_v2TileGeneration, pHalfCoC->GetTextureID()))
++			{
++				static CCryNameTSCRC techTile("DofV2Tile");
++				m_passV2Tile.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++				m_passV2Tile.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++				m_passV2Tile.SetTechnique(pShader, techTile, 0);
++				m_passV2Tile.SetRenderTarget(0, m_pTexV2Tile[0]);
++				m_passV2Tile.SetState(GS_NODEPTHTEST);
++				m_passV2Tile.SetTexture(0, pHalfCoC);
++			}
++
++			m_passV2Tile.BeginConstantUpdate();
++			m_passV2Tile.SetConstant(dofV2TileName, Vec4((float)(pHalfCoC->GetWidth() - 1), (float)(pHalfCoC->GetHeight() - 1), 0.0f, 0.0f), eHWSC_Pixel);
++			m_passV2Tile.Execute();
++
++			if (m_passV2TileDilate.IsDirty(m_v2TileGeneration))
++			{
++				static CCryNameTSCRC techDilate("DofV2TileDilate");
++				m_passV2TileDilate.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++				m_passV2TileDilate.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++				m_passV2TileDilate.SetTechnique(pShader, techDilate, 0);
++				m_passV2TileDilate.SetRenderTarget(0, m_pTexV2Tile[1]);
++				m_passV2TileDilate.SetState(GS_NODEPTHTEST);
++				m_passV2TileDilate.SetTexture(0, m_pTexV2Tile[0]);
++			}
++
++			m_passV2TileDilate.BeginConstantUpdate();
++			m_passV2TileDilate.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
++			m_passV2TileDilate.SetConstant(dofV2TileName, Vec4(vDofV2TileLast.x, vDofV2TileLast.y, (float)nDilate, fReachScale), eHWSC_Pixel);
++			m_passV2TileDilate.Execute();
++		}
++
++		if (nV2Features & 2)
++		{
++			PROFILE_LABEL_SCOPE("GATHER V2 LEVELS");
++
++			// The quarter and eighth resolution targets of the screen space reflections, which
++			// are done with them long before this stage runs
++			for (int i = 0; i < 2; ++i)
++			{
++				CTexture* const pSrcNear = m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i][0];
++				CTexture* const pSrcFar = m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i][1];
++
++				if (m_passV2Level[i].IsDirty(pSrcNear->GetTextureID(), m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][0]->GetTextureID()))
++				{
++					static CCryNameTSCRC techLevel("DofV2Level");
++					m_passV2Level[i].SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++					m_passV2Level[i].SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++					m_passV2Level[i].SetTechnique(pShader, techLevel, 0);
++					m_passV2Level[i].SetRenderTarget(0, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][0]);
++					m_passV2Level[i].SetRenderTarget(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[i + 1][1]);
++					m_passV2Level[i].SetState(GS_NODEPTHTEST);
++					m_passV2Level[i].SetTexture(0, pSrcNear);
++					m_passV2Level[i].SetTexture(1, pSrcFar);
++				}
++
++				m_passV2Level[i].BeginConstantUpdate();
++				m_passV2Level[i].SetConstant(dofV2TileName, Vec4((float)(pSrcNear->GetWidth() - 1), (float)(pSrcNear->GetHeight() - 1), 0.0f, 0.0f), eHWSC_Pixel);
++				m_passV2Level[i].Execute();
++			}
++		}
++	}
++
+ 	{
+ 		// 1st gather pass
+ 		{
+@@ -801,13 +972,20 @@ void CDepthOfFieldStage::Execute()
+ 			const float fRecipTaps = 1.0f / ((float)nSquareTapsSide - 1.0f);
+ 
+ 			Vec4 vTaps[11 * 11];
+-			for (int32 y = 0; y < nSquareTapsSide; ++y)
++			if (bGatherV2)
+ 			{
+-				for (int32 x = 0; x < nSquareTapsSide; ++x)
++				BuildV2RingTaps(vTaps, bMaskKernel, fNumApertureSides, fIrisExponent, fBladeRotation);
++			}
++			else
++			{
++				for (int32 y = 0; y < nSquareTapsSide; ++y)
+ 				{
+-					Vec4 t = Vec4(x * fRecipTaps, y * fRecipTaps, 0, 0);
+-					vTaps[x + y * nSquareTapsSide] = bMaskKernel ? SampleMaskKernelTap(((float)(x + y * nSquareTapsSide) + 0.5f) / (float)(nSquareTapsSide * nSquareTapsSide), RadicalInverse2((uint32)(x + y * nSquareTapsSide)))
+-					                                             : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
++					for (int32 x = 0; x < nSquareTapsSide; ++x)
++					{
++						Vec4 t = Vec4(x * fRecipTaps, y * fRecipTaps, 0, 0);
++						vTaps[x + y * nSquareTapsSide] = bMaskKernel ? SampleMaskKernelTap(((float)(x + y * nSquareTapsSide) + 0.5f) / (float)(nSquareTapsSide * nSquareTapsSide), RadicalInverse2((uint32)(x + y * nSquareTapsSide)))
++						                                             : ToUnitDisk(t, fNumApertureSides, fIrisExponent, fBladeRotation);
++					}
+ 				}
+ 			}
+ 
+@@ -820,7 +998,35 @@ void CDepthOfFieldStage::Execute()
+ 
+ 			PROFILE_LABEL_SCOPE("FAR/NEAR LAYER");
+ 
+-			if (m_passGather0.IsDirty(nLensRTMask))
++			// Gather v2 writes the same three targets from its own technique
++			CFullscreenPass& passGather = bGatherV2 ? m_passV2Gather : m_passGather0;
++			const bool bV2Levels = (nV2Features & 2) != 0;
++
++			if (bGatherV2)
++			{
++				if (m_passV2Gather.IsDirty(m_v2TileGeneration, bV2Levels))
++				{
++					static CCryNameTSCRC techDofV2("DofV2");
++					m_passV2Gather.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++					m_passV2Gather.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++					m_passV2Gather.SetTechnique(pShader, techDofV2, 0);
++					m_passV2Gather.SetRenderTarget(0, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][2]);
++					m_passV2Gather.SetRenderTarget(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][3]);
++					m_passV2Gather.SetRenderTarget(2, m_graphicsPipelineResources.m_pTexSceneCoCTemp);
++					m_passV2Gather.SetState(GS_NODEPTHTEST);
++
++					m_passV2Gather.SetTexture(0, m_pTexV2Tile[1]);
++					m_passV2Gather.SetTexture(1, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][0]);
++					m_passV2Gather.SetTexture(2, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[0][1]);
++					// Without the levels the shader only ever reads level 0; the slots still need a texture
++					m_passV2Gather.SetTexture(3, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 1 : 0][0]);
++					m_passV2Gather.SetTexture(4, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 1 : 0][1]);
++					m_passV2Gather.SetTexture(5, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 2 : 0][0]);
++					m_passV2Gather.SetTexture(6, m_graphicsPipelineResources.m_pTexHDRTargetMaskedScaled[bV2Levels ? 2 : 0][1]);
++					m_passV2Gather.SetSampler(0, EDefaultSamplerStates::LinearClamp);
++				}
++			}
++			else if (m_passGather0.IsDirty(nLensRTMask))
+ 			{
+ 				static CCryNameTSCRC techDOF("Dof");
+ 				m_passGather0.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+@@ -840,15 +1046,25 @@ void CDepthOfFieldStage::Execute()
+ 				m_passGather0.SetSampler(1, EDefaultSamplerStates::LinearClamp);
+ 			}
+ 
+-			m_passGather0.BeginConstantUpdate();
++			passGather.BeginConstantUpdate();
+ 			vDofParams1.z = (float)(nSquareTapsSide * nSquareTapsSide);
+-			m_passGather0.SetConstant(dofFocusParam0Name, vDofParams0, eHWSC_Pixel);
+-			m_passGather0.SetConstant(dofFocusParam1Name, vDofParams1, eHWSC_Pixel);
+-			m_passGather0.SetConstantArray(dofTapsName, vTaps, nSquareTapsSide * nSquareTapsSide, eHWSC_Pixel);
+-			m_passGather0.SetConstant(dofFieldPupilName, vFieldPupil, eHWSC_Pixel);
+-			m_passGather0.SetConstant(dofFieldPupil2Name, vFieldPupil2, eHWSC_Pixel);
+-			m_passGather0.SetConstant(dofAxialChromaticName, vAxialChromatic, eHWSC_Pixel);
+-			m_passGather0.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
++			passGather.SetConstant(dofFocusParam0Name, vDofParams0, eHWSC_Pixel);
++			passGather.SetConstant(dofFocusParam1Name, vDofParams1, eHWSC_Pixel);
++			passGather.SetConstantArray(dofTapsName, vTaps, nSquareTapsSide * nSquareTapsSide, eHWSC_Pixel);
++			passGather.SetConstant(dofFieldPupilName, vFieldPupil, eHWSC_Pixel);
++			passGather.SetConstant(dofFieldPupil2Name, vFieldPupil2, eHWSC_Pixel);
++			passGather.SetConstant(dofAxialChromaticName, vAxialChromatic, eHWSC_Pixel);
++			if (bGatherV2)
++			{
++				// The same constant with the reach cap of v2 in place of the stock one
++				passGather.SetConstant(dofLensModelName, Vec4(vDofLensModel.x, vDofLensModel.y, (vDofLensModel.z < 0.0f) ? -fV2Cap : fV2Cap, vDofLensModel.w), eHWSC_Pixel);
++				passGather.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
++				passGather.SetConstant(dofV2TileName, vDofV2TileLast, eHWSC_Pixel);
++			}
++			else
++			{
++				passGather.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
++			}
+ 			// Jitter amplitude: half the tap spacing. The taps are a square grid mapped onto the
+ 			// unit disc, so the spacing there is 2 / side and half of it is 1 / side - the largest
+ 			// offset that keeps a tap inside its own stratum, which is what makes the jitter
+@@ -867,9 +1083,9 @@ void CDepthOfFieldStage::Execute()
+ 				vGather0Lens2.y = fJitterAmount / (float)nSquareTapsSide;
+ 				if (bMaskKernel)
+ 					vGather0Lens2.y *= 0.25f;
+-				m_passGather0.SetConstant(dofLensModel2Name, vGather0Lens2, eHWSC_Pixel);
++				passGather.SetConstant(dofLensModel2Name, vGather0Lens2, eHWSC_Pixel);
+ 			}
+-			m_passGather0.Execute();
++			passGather.Execute();
+ 
+ 			// The tap count is the one number that says whether the dense kernel actually reached
+ 			// the shader, so it rides the existing kernel line.
+@@ -959,7 +1175,9 @@ void CDepthOfFieldStage::Execute()
+ 		{
+ 			PROFILE_LABEL_SCOPE("COMPOSITE");
+ 
+-			if (m_passComposition.IsDirty(nLensRTMask))
++			CTexture* const pV2TileBind = bGatherV2 ? m_pTexV2Tile[1].get() : CRendererResources::s_ptexBlack;
++
++			if (m_passComposition.IsDirty(nLensRTMask, pV2TileBind->GetTextureID(), m_v2TileGeneration))
+ 			{
+ 				static CCryNameTSCRC techCompositeDof("CompositeDof");
+ 				m_passComposition.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+@@ -974,6 +1192,7 @@ void CDepthOfFieldStage::Execute()
+ 
+ 				m_passComposition.SetTexture(0, m_graphicsPipelineResources.m_pTexLinearDepth);
+ 				m_passComposition.SetTexture(4, m_graphicsPipelineResources.m_pTexSceneTarget);
++				m_passComposition.SetTexture(5, pV2TileBind);
+ 				m_passComposition.SetSampler(0, EDefaultSamplerStates::PointClamp);
+ 				// The composite recomputes the circle of confusion, which now needs the field
+ 				// vector, i.e. PS_ScreenSize from the per-view constant buffer.
+@@ -990,6 +1209,9 @@ void CDepthOfFieldStage::Execute()
+ 			m_passComposition.SetConstant(dofLensModelName, vDofLensModel, eHWSC_Pixel);
+ 			// LensModelCoC clamps to the physical cap, so every pass that calls it needs it.
+ 			m_passComposition.SetConstant(dofLensModel2Name, vDofLensModel2, eHWSC_Pixel);
++			// z is 0 unless gather v2 runs, and the composite then does what it always did
++			m_passComposition.SetConstant(dofV2ParamsName, vDofV2Params, eHWSC_Pixel);
++			m_passComposition.SetConstant(dofV2TileName, vDofV2TileLast, eHWSC_Pixel);
+ 			m_passComposition.Execute();
+ 		}
+ 	}
+@@ -1052,6 +1274,86 @@ void CDepthOfFieldStage::ReleaseSplatLayers()
+ 	m_splatLayerHeight = 0;
+ }
+ 
++bool CDepthOfFieldStage::AcquireV2Tiles(int halfWidth, int halfHeight)
++{
++	const int width = (halfWidth + kDofV2TileSize - 1) / kDofV2TileSize;
++	const int height = (halfHeight + kDofV2TileSize - 1) / kDofV2TileSize;
++	if (width <= 0 || height <= 0)
++		return false;
++
++	if (m_pTexV2Tile[0] && m_pTexV2Tile[1] && m_v2TileWidth == width && m_v2TileHeight == height)
++		return true;
++
++	ReleaseV2Tiles();
++
++	const uint32 flags = FT_NOMIPS | FT_DONT_STREAM | FT_USAGE_RENDERTARGET;
++	const std::string name0 = "$DofV2Tile0" + m_graphicsPipeline.GetUniqueIdentifierName();
++	const std::string name1 = "$DofV2Tile1" + m_graphicsPipeline.GetUniqueIdentifierName();
++
++	m_pTexV2Tile[0] = CTexture::GetOrCreateRenderTarget(name0.c_str(), width, height, Clr_Transparent, eTT_2D, flags, eTF_R16G16B16A16F);
++	m_pTexV2Tile[1] = CTexture::GetOrCreateRenderTarget(name1.c_str(), width, height, Clr_Transparent, eTT_2D, flags, eTF_R16G16B16A16F);
++
++	if (!CTexture::IsTextureExist(m_pTexV2Tile[0]) || !CTexture::IsTextureExist(m_pTexV2Tile[1]))
++	{
++		ReleaseV2Tiles();
++		return false;
++	}
++
++	m_v2TileWidth = width;
++	m_v2TileHeight = height;
++	++m_v2TileGeneration;
++	return true;
++}
++
++void CDepthOfFieldStage::ReleaseV2Tiles()
++{
++	m_pTexV2Tile[0].reset();
++	m_pTexV2Tile[1].reset();
++	m_v2TileWidth = 0;
++	m_v2TileHeight = 0;
++}
++
++// The 121 taps of gather v2: the centre and five rings of 8, 16, 24, 32 and 40, every tap
++// standing for the same area of the pupil. The shader relies on the order - the first 49 taps
++// are the centre and three rings, which it spreads over the whole disc for its sparser loop.
++// A mask kernel has no rings of its own: its taps are sorted by radius, which puts them in the
++// same order.
++void CDepthOfFieldStage::BuildV2RingTaps(Vec4* pTaps, bool bMaskKernel, float blades, float shapeExponent, float rotation) const
++{
++	const int nRings = 5;
++	const int nTaps = 121;
++
++	if (bMaskKernel)
++	{
++		for (int i = 0; i < nTaps; ++i)
++			pTaps[i] = SampleMaskKernelTap(((float)i + 0.5f) / (float)nTaps, RadicalInverse2((uint32)i));
++
++		std::sort(pTaps, pTaps + nTaps, [](const Vec4& a, const Vec4& b)
++		{
++			return a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y;
++		});
++		return;
++	}
++
++	pTaps[0] = Vec4(0.0f, 0.0f, powf(NGon_Rad(-rotation, blades), shapeExponent), 0.0f);
++
++	int n = 1;
++	for (int k = 1; k <= nRings; ++k)
++	{
++		const int nCount = 8 * k;
++		// The rim of the disc is half a ring spacing past the last ring
++		const float fRadius = (float)k / ((float)nRings + 0.5f);
++		for (int j = 0; j < nCount; ++j)
++		{
++			// Every ring starts at another angle, so the taps do not line up along spokes
++			const float fAngle = gf_PI2 * ((float)j + 0.618f * (float)k) / (float)nCount;
++			const float fPolyRad = powf(NGon_Rad(fAngle - rotation, blades), shapeExponent);
++			const float rr = fRadius * fPolyRad;
++			pTaps[n++] = Vec4(rr * cosf(fAngle), rr * sinf(fAngle), fPolyRad, 0.0f);
++		}
++	}
++}
++
+ // The ghost layer. Same size and format as the splat layers - the ghost draws are rasterized at
+ // native layer resolution, so anything smaller would only cost the discs their edges - but its
+ // own allocation, because it must survive past the splat overlay: it is added to the frame after
+@@ -1096,6 +1398,7 @@ void CDepthOfFieldStage::Resize(int renderWidth, int renderHeight)
+ 	ReleaseSplatLayers();
+ 	ReleaseGhostLayer();
+ 	ReleaseSpriteBudgetTargets();
++	ReleaseV2Tiles();
+ }
+ 
+ //////////////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.h
+index 376c1d73..247a273c 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/DepthOfField.h
+@@ -34,6 +34,12 @@ public:
+ 	{
+ 		for (auto& pass : m_passTileMinCoC)
+ 			pass.SetGraphicsPipeline(&graphicsPipeline);
++
++		m_passV2Tile.SetGraphicsPipeline(&graphicsPipeline);
++		m_passV2TileDilate.SetGraphicsPipeline(&graphicsPipeline);
++		m_passV2Gather.SetGraphicsPipeline(&graphicsPipeline);
++		for (auto& pass : m_passV2Level)
++			pass.SetGraphicsPipeline(&graphicsPipeline);
+ 	}
+ 
+ 	bool IsStageActive(EShaderRenderingFlags flags) const final
+@@ -230,6 +236,7 @@ private:
+ 	float              m_maskBound = 1.0f;          // pupil bounding radius in mask units (min(iris, 1))
+ 	float              m_maskFill = 1.0f;           // pupil fill fraction of the splat quad
+ 	float              m_maskRotation = 0.0f;       // mask rotation in radians, applied to the gather taps
++	std::vector<Vec2>  m_pupilPoints;               // scratch: the points handed to an EXR pupil capture
+ 	std::string        m_maskCDFTexName;
+ 
+ 	// Wave-optics glare kernel and the two per-frame scalars that scale it onto the sensor.
+@@ -240,4 +247,18 @@ private:
+ 	float              m_fDiffractionSensorWidthMM = 36.0f;
+ 
+ 	bool m_bWroteHDRTarget = false;
++
++	// Gather v2 (r_DepthOfFieldGatherMethod 1)
++	CFullscreenPass      m_passV2Tile;
++	CFullscreenPass      m_passV2TileDilate;
++	CFullscreenPass      m_passV2Level[2];
++	CFullscreenPass      m_passV2Gather;
++	_smart_ptr<CTexture> m_pTexV2Tile[2];        //!< 8x8 blocks of the half resolution CoC: near max, far max, far min; as found and dilated
++	int                  m_v2TileWidth = 0;
++	int                  m_v2TileHeight = 0;
++	int                  m_v2TileGeneration = 0; //!< counts allocations, for the dirty keys of the passes
++
++	bool AcquireV2Tiles(int halfWidth, int halfHeight);
++	void ReleaseV2Tiles();
++	void BuildV2RingTaps(Vec4* pTaps, bool bMaskKernel, float blades, float shapeExponent, float rotation) const;
+ };
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index eb5f3476..506c9d23 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -4,9 +4,16 @@
+ #include "MotionBlur.h"
+ #include "DepthOfField.h"
+ #include "D3DPostProcess.h"
++#include "SceneReferredExport.h"
+ 
+ float CMotionBlurStage::ComputeMotionScale()
+ {
++	// An EXR capture that averages several renders per frame: each render blurs over the gap to
++	// the next one and no further, and the sum of them is the shutter.
++	float fSubFrameScale = 1.0f;
++	if (CSceneReferredExport::Get().GetSubFrameMotionScale(fSubFrameScale))
++		return fSubFrameScale;
++
+ 	// The length of the generated motion vectors is proportional to the current time step, so we need
+ 	// to rescale the motion vectors to simulate a constant camera exposure time
+ 
+@@ -67,6 +74,13 @@ void CMotionBlurStage::Execute()
+ 	mViewProjPrev = mViewProjPrev * GetUtils().m_pProj * GetUtils().m_pScaleBias;
+ 	mViewProjPrev.Transpose();
+ 
++	if (CRenderer::CV_r_MotionBlurMethod == 1 &&
++	    PrepareV2Resources(m_graphicsPipelineResources.m_pTexHDRTarget->GetWidth(), m_graphicsPipelineResources.m_pTexHDRTarget->GetHeight()))
++	{
++		ExecuteV2(mViewProjPrev, bCopyHDRTarget, vpWidth, vpHeight);
++		return;
++	}
++
+ 	float tileCountX = (float)m_graphicsPipelineResources.m_pTexVelocityTiles[1]->GetWidth();
+ 	float tileCountY = (float)m_graphicsPipelineResources.m_pTexVelocityTiles[1]->GetHeight();
+ 
+@@ -224,3 +238,257 @@ void CMotionBlurStage::Execute()
+ 		m_passMotionBlur.Execute();
+ 	}
+ }
++
++//////////////////////////////////////////////////////////////////////////
++// r_MotionBlurMethod 1
++//////////////////////////////////////////////////////////////////////////
++
++namespace
++{
++bool PrepareMBv2Target(_smart_ptr<CTexture>& pTex, const std::string& name, int width, int height, ETEX_Format format, int& generation)
++{
++	if (!pTex)
++		pTex = CTexture::GetOrCreateRenderTarget(name.c_str(), width, height, Clr_Empty, eTT_2D, FT_DONT_STREAM | FT_NOMIPS, eTF_Unknown);
++
++	if (pTex->Invalidate(width, height, format) || !CTexture::IsTextureExist(pTex))
++	{
++		pTex->CreateRenderTarget(format, Clr_Empty);
++		++generation;
++	}
++
++	return CTexture::IsTextureExist(pTex);
++}
++}
++
++bool CMotionBlurStage::PrepareV2Resources(int width, int height)
++{
++	const std::string& id = m_graphicsPipeline.GetUniqueIdentifierName();
++
++	const int w8 = (width + 7) / 8;
++	const int h8 = (height + 7) / 8;
++	const int w32 = (w8 + 3) / 4;
++	const int h32 = (h8 + 3) / 4;
++
++	// The generation counts every re-creation and is part of each pass's dirty key: a texture
++	// that is created again keeps its ID while its device texture is a new one.
++	bool bOk = true;
++	bOk &= PrepareMBv2Target(m_pTexV2VelDepth, "$MBVelDepth" + id, width, height, eTF_R16G16B16A16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2Tile8, "$MBTile8" + id, w8, h8, eTF_R16G16B16A16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2Tile[0], "$MBTile" + id, w32, h32, eTF_R16G16B16A16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2TileInfo[0], "$MBTileInfo" + id, w32, h32, eTF_R16G16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2Tile[1], "$MBTileDilated" + id, w32, h32, eTF_R16G16B16A16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2TileInfo[1], "$MBTileInfoDilated" + id, w32, h32, eTF_R16G16F, m_v2ResourceGeneration);
++	bOk &= PrepareMBv2Target(m_pTexV2Filtered, "$MBFiltered" + id, width, height, eTF_R16G16B16A16F, m_v2ResourceGeneration);
++	return bOk;
++}
++
++// Pack (velocity in pixels + depth) -> 8 px level -> 32 px tiles with a second direction ->
++// dilation and classification -> filter. Still tiles are discarded by the filter, uniform ones
++// take a plain average; only the rest pays for the depth-aware filter.
++void CMotionBlurStage::ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, int vpWidth, int vpHeight)
++{
++	CShader* pShader = CShaderMan::s_shPostMotionBlur;
++
++	const int width = m_pTexV2VelDepth->GetWidth();
++	const int height = m_pTexV2VelDepth->GetHeight();
++	const int w8 = m_pTexV2Tile8->GetWidth();
++	const int h8 = m_pTexV2Tile8->GetHeight();
++	const int tileW = m_pTexV2Tile[0]->GetWidth();
++	const int tileH = m_pTexV2Tile[0]->GetHeight();
++
++	// Half extent of the longest smear, in pixels, and how many 32 px tiles it can cross.
++	const float maxLength = clamp_tpl(CRenderer::CV_r_MotionBlurMaxLength, 0.0f, 0.25f);
++	const float maxHalfPx = max(0.5f * maxLength * (float)width, 1.0f);
++	const int dilateRadius = clamp_tpl((int)ceilf(maxHalfPx / 32.0f), 1, 6);
++
++	static const float kSamplePairs[3] = { 6.0f, 8.0f, 12.0f };
++	const float samplePairs = kSamplePairs[clamp_tpl(CRenderer::CV_r_MotionBlurQuality, 0, 2)];
++
++	// Ones digit: debug view. Tens digit: test pattern in place of the real velocities.
++	const int debugMode = max(CRenderer::CV_r_MotionBlurDebug, 0);
++	const int debugViewMode = debugMode % 10;
++	const float debugView = (debugViewMode >= 1 && debugViewMode <= 3) ? (float)debugViewMode : 0.0f;
++	Vec4 testPattern(0, 0, 0, 0);
++	if (debugMode / 10 == 1)
++		testPattern = Vec4(maxHalfPx, 0, 0, 1);
++	else if (debugMode / 10 == 2)
++		testPattern = Vec4(0, 0, maxHalfPx / (0.5f * (float)height), 1);
++	else if (debugMode / 10 == 3)
++		testPattern = Vec4(maxHalfPx, 0, 10.0f, 2);
++	else if (debugMode / 10 == 4)
++		testPattern = Vec4(maxHalfPx, 0, 10.0f, 3);
++
++	const Vec4 mbParams(ComputeMotionScale(), maxHalfPx, debugView, samplePairs);
++	const Vec4 screenParams((float)width, (float)height, 1.0f / (float)width, 1.0f / (float)height);
++
++	static CCryNameR paramsName("vMBv2Params");
++	static CCryNameR screenName("vMBv2Screen");
++	static CCryNameR tileName("vMBv2Tile");
++	static CCryNameR testName("vMBv2Test");
++
++	{
++		PROFILE_LABEL_SCOPE("MB2 PACK");
++
++		CMotionBlur* pMB = (CMotionBlur*)PostEffectMgr()->GetEffect(EPostEffectID::MotionBlur);
++		const float maxRange = 32.0f;
++		const float amount = clamp_tpl<float>(pMB->m_pRadBlurAmount->GetParam() / maxRange, 0.0f, 1.0f);
++		const float radius = 1.0f / clamp_tpl<float>(pMB->m_pRadBlurRadius->GetParam(), 1e-6f, 2.0f);
++		const Vec4 blurDir = pMB->m_pDirectionalBlurVec->GetParamVec4();
++		Vec4 dirBlurParam = Vec4(blurDir.x * (maxRange / (float)vpWidth), blurDir.y * (maxRange / (float)vpHeight), (float)vpWidth / (float)vpHeight, 1.0f);
++		Vec4 radBlurParam = Vec4(pMB->m_pRadBlurScreenPosX->GetParam() * dirBlurParam.z, pMB->m_pRadBlurScreenPosY->GetParam(), radius * amount, amount);
++
++		// The stock pass compiles the radial blur out below this threshold; here it is a
++		// constant, zeroed for the same result.
++		const bool bRadialBlur = amount + (blurDir.x * blurDir.x) + (blurDir.y * blurDir.y) > 1.0f / (float)vpWidth;
++		if (!bRadialBlur)
++		{
++			dirBlurParam = Vec4(0, 0, 0, 0);
++			radBlurParam = Vec4(0, 0, 0, 0);
++		}
++
++		CTexture* pVelocityObjects = GetUtils().GetVelocityObjectRT(RenderView());
++
++		if (m_passV2Pack.IsDirty(m_v2ResourceGeneration, pVelocityObjects->GetTextureID(), width, height))
++		{
++			static CCryNameTSCRC techPack("MotionBlurV2Pack");
++			m_passV2Pack.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2Pack.SetTechnique(pShader, techPack, 0);
++			m_passV2Pack.SetRenderTarget(0, m_pTexV2VelDepth);
++			m_passV2Pack.SetState(GS_NODEPTHTEST);
++			m_passV2Pack.SetTexture(0, m_graphicsPipelineResources.m_pTexLinearDepth);
++			m_passV2Pack.SetTexture(1, pVelocityObjects);
++			m_passV2Pack.SetSampler(0, EDefaultSamplerStates::PointClamp);
++			m_passV2Pack.SetRequireWorldPos(true);
++		}
++
++		static CCryNameR viewProjPrevName("mViewProjPrev");
++		static CCryNameR dirBlurName("vDirectionalBlur");
++		static CCryNameR radBlurName("vRadBlurParam");
++
++		m_passV2Pack.BeginConstantUpdate();
++
++		// Execute() hands the matrix over transposed; the shader takes it the other way round,
++		// exactly as the stock pack pass does.
++		mViewProjPrev.Transpose();
++		m_passV2Pack.SetConstantArray(viewProjPrevName, (Vec4*)mViewProjPrev.GetData(), 4, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(dirBlurName, dirBlurParam, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(radBlurName, radBlurParam, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(paramsName, mbParams, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(screenName, screenParams, eHWSC_Pixel);
++		m_passV2Pack.SetConstant(testName, testPattern, eHWSC_Pixel);
++
++		m_passV2Pack.Execute();
++	}
++
++	{
++		PROFILE_LABEL_SCOPE("MB2 TILES");
++
++		if (m_passV2Tile8.IsDirty(m_v2ResourceGeneration, width, height))
++		{
++			static CCryNameTSCRC techTile8("MotionBlurV2Tile8");
++			m_passV2Tile8.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2Tile8.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2Tile8.SetTechnique(pShader, techTile8, 0);
++			m_passV2Tile8.SetRenderTarget(0, m_pTexV2Tile8);
++			m_passV2Tile8.SetState(GS_NODEPTHTEST);
++			m_passV2Tile8.SetTextureSamplerPair(0, m_pTexV2VelDepth, EDefaultSamplerStates::PointClamp);
++		}
++
++		m_passV2Tile8.BeginConstantUpdate();
++		m_passV2Tile8.SetConstant(tileName, Vec4((float)(width - 1), (float)(height - 1), 0, 0), eHWSC_Pixel);
++		m_passV2Tile8.Execute();
++
++		if (m_passV2Tile32.IsDirty(m_v2ResourceGeneration, width, height))
++		{
++			static CCryNameTSCRC techTile32("MotionBlurV2Tile32");
++			m_passV2Tile32.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2Tile32.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2Tile32.SetTechnique(pShader, techTile32, 0);
++			m_passV2Tile32.SetRenderTarget(0, m_pTexV2Tile[0]);
++			m_passV2Tile32.SetRenderTarget(1, m_pTexV2TileInfo[0]);
++			m_passV2Tile32.SetState(GS_NODEPTHTEST);
++			m_passV2Tile32.SetTextureSamplerPair(0, m_pTexV2Tile8, EDefaultSamplerStates::PointClamp);
++		}
++
++		m_passV2Tile32.BeginConstantUpdate();
++		m_passV2Tile32.SetConstant(tileName, Vec4((float)(w8 - 1), (float)(h8 - 1), 0, 0), eHWSC_Pixel);
++		m_passV2Tile32.Execute();
++
++		if (m_passV2Dilate.IsDirty(m_v2ResourceGeneration, width, height))
++		{
++			static CCryNameTSCRC techDilate("MotionBlurV2Dilate");
++			m_passV2Dilate.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2Dilate.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2Dilate.SetTechnique(pShader, techDilate, 0);
++			m_passV2Dilate.SetRenderTarget(0, m_pTexV2Tile[1]);
++			m_passV2Dilate.SetRenderTarget(1, m_pTexV2TileInfo[1]);
++			m_passV2Dilate.SetState(GS_NODEPTHTEST);
++			m_passV2Dilate.SetTextureSamplerPair(0, m_pTexV2Tile[0], EDefaultSamplerStates::PointClamp);
++			m_passV2Dilate.SetTexture(1, m_pTexV2TileInfo[0]);
++		}
++
++		m_passV2Dilate.BeginConstantUpdate();
++		m_passV2Dilate.SetConstant(tileName, Vec4((float)(tileW - 1), (float)(tileH - 1), (float)dilateRadius, 0), eHWSC_Pixel);
++		m_passV2Dilate.Execute();
++	}
++
++	{
++		PROFILE_LABEL_SCOPE("MB2 FILTER");
++
++		// Same source rule as the stock path: see the comments in Execute().
++		if (bCopyHDRTarget)
++		{
++			m_passCopy.Execute(m_graphicsPipelineResources.m_pTexHDRTarget, m_graphicsPipelineResources.m_pTexSceneTargetR11G11B10F[0]);
++		}
++
++		CTexture* pSource = bCopyHDRTarget ? m_graphicsPipelineResources.m_pTexSceneTargetR11G11B10F[0] : m_graphicsPipelineResources.m_pTexHDRTargetPrev[RenderView()->GetCurrentEye()];
++
++		// With the post filter the result goes to a target of its own first, cleared so that
++		// what the filter skipped reads as "not written".
++		const bool bPostFilter = CRenderer::CV_r_MotionBlurPostFilter != 0;
++		CTexture* pFiltered = m_pTexV2Filtered;
++		CTexture* pFilterTarget = bPostFilter ? pFiltered : m_graphicsPipelineResources.m_pTexHDRTarget;
++
++		if (bPostFilter)
++		{
++			CClearSurfacePass::Execute(pFiltered, Clr_Transparent);
++		}
++
++		if (m_passV2Filter.IsDirty(m_v2ResourceGeneration, pSource->GetTextureID(), width, height, bPostFilter))
++		{
++			static CCryNameTSCRC techFilter("MotionBlurV2Filter");
++			m_passV2Filter.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2Filter.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2Filter.SetTechnique(pShader, techFilter, 0);
++			m_passV2Filter.SetRenderTarget(0, pFilterTarget);
++			m_passV2Filter.SetState(GS_NODEPTHTEST);
++			m_passV2Filter.SetTexture(0, pSource);
++			m_passV2Filter.SetTexture(1, m_pTexV2VelDepth);
++			m_passV2Filter.SetTexture(2, m_pTexV2Tile[1]);
++			m_passV2Filter.SetTexture(3, m_pTexV2TileInfo[1]);
++			m_passV2Filter.SetSampler(0, EDefaultSamplerStates::LinearClamp);
++		}
++
++		m_passV2Filter.BeginConstantUpdate();
++		m_passV2Filter.SetConstant(paramsName, mbParams, eHWSC_Pixel);
++		m_passV2Filter.SetConstant(screenName, screenParams, eHWSC_Pixel);
++		m_passV2Filter.SetConstant(tileName, Vec4((float)(tileW - 1), (float)(tileH - 1), bPostFilter ? 1.0f : 0.0f, 0), eHWSC_Pixel);
++		m_passV2Filter.Execute();
++
++		if (bPostFilter)
++		{
++			if (m_passV2PostFilter.IsDirty(m_v2ResourceGeneration, width, height))
++			{
++				static CCryNameTSCRC techPostFilter("MotionBlurV2PostFilter");
++				m_passV2PostFilter.SetPrimitiveFlags(CRenderPrimitive::eFlags_None);
++				m_passV2PostFilter.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++				m_passV2PostFilter.SetTechnique(pShader, techPostFilter, 0);
++				m_passV2PostFilter.SetRenderTarget(0, m_graphicsPipelineResources.m_pTexHDRTarget);
++				m_passV2PostFilter.SetState(GS_NODEPTHTEST);
++				m_passV2PostFilter.SetTextureSamplerPair(0, pFiltered, EDefaultSamplerStates::PointClamp);
++			}
++
++			m_passV2PostFilter.Execute();
++		}
++	}
++}
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+index 8fb25fac..8d41163c 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+@@ -18,7 +18,13 @@ public:
+ 		, m_passTileGen2(&graphicsPipeline)
+ 		, m_passNeighborMax(&graphicsPipeline)
+ 		, m_passCopy(&graphicsPipeline)
+-		, m_passMotionBlur(&graphicsPipeline) {}
++		, m_passMotionBlur(&graphicsPipeline)
++		, m_passV2Pack(&graphicsPipeline)
++		, m_passV2Tile8(&graphicsPipeline)
++		, m_passV2Tile32(&graphicsPipeline)
++		, m_passV2Dilate(&graphicsPipeline)
++		, m_passV2Filter(&graphicsPipeline)
++		, m_passV2PostFilter(&graphicsPipeline) {}
+ 
+ 	bool IsStageActive(EShaderRenderingFlags flags) const final
+ 	{
+@@ -30,6 +36,10 @@ public:
+ private:
+ 	float ComputeMotionScale();
+ 
++	// r_MotionBlurMethod 1
++	bool  PrepareV2Resources(int width, int height);
++	void  ExecuteV2(Matrix44A mViewProjPrev, bool bCopyHDRTarget, int vpWidth, int vpHeight);
++
+ private:
+ 	CFullscreenPass  m_passPacking;
+ 	CFullscreenPass  m_passTileGen1;
+@@ -37,4 +47,19 @@ private:
+ 	CFullscreenPass  m_passNeighborMax;
+ 	CStretchRectPass m_passCopy;
+ 	CFullscreenPass  m_passMotionBlur;
++
++	// r_MotionBlurMethod 1. Its own textures: $Velocity is also read and written by the snow
++	// stage after this one, so the stock one keeps its format and its content.
++	CFullscreenPass      m_passV2Pack;
++	CFullscreenPass      m_passV2Tile8;
++	CFullscreenPass      m_passV2Tile32;
++	CFullscreenPass      m_passV2Dilate;
++	CFullscreenPass      m_passV2Filter;
++	CFullscreenPass      m_passV2PostFilter;
++	_smart_ptr<CTexture> m_pTexV2VelDepth;     // full resolution. xy: half extent of the smear (px), z: depth (m), w: length
++	_smart_ptr<CTexture> m_pTexV2Tile8;        // 1/8. xy: longest velocity, zw: mean velocity
++	_smart_ptr<CTexture> m_pTexV2Tile[2];      // 1/32, before and after the dilation. xy: primary, zw: secondary velocity
++	_smart_ptr<CTexture> m_pTexV2TileInfo[2];  // 1/32. [0] xy: mean velocity, [1] x: class, y: primary length
++	_smart_ptr<CTexture> m_pTexV2Filtered;     // full resolution, filter output on its way to the post filter. a: blur amount, 0 = not written
++	int                  m_v2ResourceGeneration = 0;
+ };
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.cpp
+index 650d6400..d531c0a7 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.cpp
+@@ -5,6 +5,7 @@
+ #include "D3DPostProcess.h"
+ #include "GraphicsPipeline/LensOptics.h"
+ #include "GraphicsPipeline/ColorGrading.h"
++#include "GraphicsPipeline/SceneReferredExport.h"
+ 
+ #include <Common/RenderDisplayContext.h>
+ 
+@@ -110,6 +111,18 @@ void CPostAAStage::CalculateJitterOffsets(int renderWidth, int renderHeight, CRe
+ {
+ 	pRenderView->m_vProjMatrixSubPixoffset = Vec2(0.0f, 0.0f);
+ 
++	// An EXR capture that averages several renders per frame brings its own offsets, one per
++	// render and the same set every output frame, whatever the anti-aliasing mode is: the file
++	// is resolved by the average, not by this stage.
++	Vec2 vExportSubSample(0.0f, 0.0f);
++	if (CSceneReferredExport::Get().GetSubFrameJitter(m_graphicsPipeline, vExportSubSample))
++	{
++		const auto& exportDownscale = gRenDev->GetRenderQuality().downscaleFactor;
++		pRenderView->m_vProjMatrixSubPixoffset.x = (vExportSubSample.x * 2.0f / (float)renderWidth)  / exportDownscale.x;
++		pRenderView->m_vProjMatrixSubPixoffset.y = (vExportSubSample.y * 2.0f / (float)renderHeight) / exportDownscale.y;
++		return;
++	}
++
+ 	// TODO: Support temporal AA in the editor
+ 	uint32 aaMode = CRenderer::FX_GetAntialiasingType();
+ 
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.cpp
+index 66c415ea..603c6fe1 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <CryThreading/IJobManager_JobDelegator.h>
+ #include <time.h>
++#include <algorithm>
+ 
+ // ---------------------------------------------------------------------------------------------
+ // The writer job. One per captured frame, low priority, and it owns its payload: the render
+@@ -304,6 +305,15 @@ bool WriteCurvesText(const char* szPath, const char* szTitle, const SSceneReferr
+ 	return WriteTextFile(szPath, text);
+ }
+ 
++//! More renders per file than this is a typing mistake, not a quality setting.
++const int kMaxSubFrames = 1024;
++//! Frames before the first output frame starts, at most.
++const int kSubFrameWarmup = 4;
++//! Renders after the long step that are not summed (see LatchSubFrames).
++const int kSubFrameRunIn = 2;
++//! How many frames in a row may miss the plan while warming up before the capture gives up.
++const int kSubFrameMaxOffPlan = 120;
++
+ } // anonymous namespace
+ 
+ CSceneReferredExport& CSceneReferredExport::Get()
+@@ -323,7 +333,8 @@ CSceneReferredExport::CSceneReferredExport()
+ 	, m_pOwner(nullptr)
+ 	, m_bTimeStepOverridden(false)
+ 	, m_fSavedFixedStep(0.0f)
+-	, m_nSavedJitter(1)
++	, m_fSavedJitter(1.0f)
++	, m_nSavedTAAPattern(1)
+ {}
+ 
+ bool CSceneReferredExport::WantsGradedTap() const
+@@ -372,12 +383,18 @@ bool CSceneReferredExport::StartSequence(const char* szFolder, const char* szPre
+ 	m_nextSlot = 0;
+ 	m_tap = clamp_tpl(CRenderer::CV_r_SceneReferredExportTap, 0, 1);
+ 	m_encoding = clamp_tpl(CRenderer::CV_r_SceneReferredExportEncoding, 0, 1);
++	ResetSubFrames();
++	m_subFrames = clamp_tpl(CRenderer::CV_r_SceneReferredExportSubFrames, 1, kMaxSubFrames);
++	m_bPupil = (m_subFrames > 1) && (CRenderer::CV_r_SceneReferredExportPupil != 0);
+ 	m_state = eState_Sequence;
+ 
+ 	ArmCdlSidecar();
+ 	SetFixedStep(true);
+ 
+ 	CryLogAlways("[EXR] capture armed: '%s/%s.%%06d.exr' from %06d", m_folder.c_str(), m_prefix.c_str(), m_frameIndex);
++	if (m_subFrames > 1)
++		CryLogAlways("[EXR] %d renders are averaged into each file (r_SceneReferredExportSubFrames)%s", m_subFrames,
++		             m_bPupil ? ", each through its own point of the aperture (r_SceneReferredExportPupil)" : "");
+ 	return true;
+ }
+ 
+@@ -414,6 +431,9 @@ bool CSceneReferredExport::RequestSingleFrame(const char* szFolder, const char*
+ 	m_nextSlot = 0;
+ 	m_tap = clamp_tpl(CRenderer::CV_r_SceneReferredExportTap, 0, 1);
+ 	m_encoding = clamp_tpl(CRenderer::CV_r_SceneReferredExportEncoding, 0, 1);
++	// One frame has no cadence, and sub-frames are spread over time: a single frame is always
++	// one render.
++	ResetSubFrames();
+ 	m_state = eState_SingleFrame;
+ 
+ 	// A single frame is its own take, so it gets its own sidecar - and, unlike a sequence, its own
+@@ -456,6 +476,7 @@ void CSceneReferredExport::Stop(const char* szReason)
+ 	const int nWritten = m_frameIndex;
+ 	m_state = eState_Idle;
+ 	SetFixedStep(false);
++	ResetSubFrames();
+ 
+ 	CryLogAlways("[EXR] capture stopped after %d frame%s%s%s", nWritten, (nWritten == 1) ? "" : "s",
+ 	             (szReason && *szReason) ? ": " : "", (szReason && *szReason) ? szReason : "");
+@@ -469,6 +490,7 @@ void CSceneReferredExport::SetFixedStep(bool bEnable)
+ {
+ 	ICVar* pFixedStep = gEnv->pConsole ? gEnv->pConsole->GetCVar("t_FixedStep") : nullptr;
+ 	ICVar* pJitter = gEnv->pConsole ? gEnv->pConsole->GetCVar("r_DepthOfFieldLensModelJitter") : nullptr;
++	ICVar* pTAAPattern = gEnv->pConsole ? gEnv->pConsole->GetCVar("r_AntialiasingTAAPattern") : nullptr;
+ 
+ 	if (bEnable)
+ 	{
+@@ -476,7 +498,9 @@ void CSceneReferredExport::SetFixedStep(bool bEnable)
+ 			return;
+ 
+ 		m_fSavedFixedStep = pFixedStep->GetFVal();
+-		m_nSavedJitter = pJitter ? pJitter->GetIVal() : 1;
++		// The jitter cvar is a float: read as an int, a strength of 0.5 came back as 0.
++		m_fSavedJitter = pJitter ? pJitter->GetFVal() : 1.0f;
++		m_nSavedTAAPattern = pTAAPattern ? pTAAPattern->GetIVal() : 1;
+ 
+ 		const float fStep = max(CRenderer::CV_r_SceneReferredExportFixedStep, 0.0f);
+ 		if (fStep > 0.0f)
+@@ -488,6 +512,13 @@ void CSceneReferredExport::SetFixedStep(bool bEnable)
+ 		if (pJitter)
+ 			pJitter->Set(2);
+ 
++		// The tap sits at tone mapping, ahead of PostAA, so no frame of a sequence is ever
++		// resolved by TAA - but under SMAA 2TX and TSAA the projection is still shifted by a
++		// different sub-pixel offset every frame, which in a sequence is the whole picture
++		// wobbling. Pattern 0 is the zero offset in CPostAAStage::CalculateJitterOffsets().
++		if (pTAAPattern)
++			pTAAPattern->Set(0);
++
+ 		m_bTimeStepOverridden = true;
+ 	}
+ 	else
+@@ -498,7 +529,23 @@ void CSceneReferredExport::SetFixedStep(bool bEnable)
+ 		if (pFixedStep)
+ 			pFixedStep->Set(m_fSavedFixedStep);
+ 		if (pJitter)
+-			pJitter->Set(m_nSavedJitter);
++			pJitter->Set(m_fSavedJitter);
++		if (pTAAPattern)
++			pTAAPattern->Set(m_nSavedTAAPattern);
++
++		// Only a sub-frame capture touches the smoothing, and only once it has latched.
++		if (m_bSmoothingOverridden)
++		{
++			if (ICVar* pSmoothing = gEnv->pConsole ? gEnv->pConsole->GetCVar("t_Smoothing") : nullptr)
++				pSmoothing->Set(m_nSavedSmoothing);
++			m_bSmoothingOverridden = false;
++		}
++		if (m_bPhysSyncOverridden)
++		{
++			if (ICVar* pPhysSync = gEnv->pConsole ? gEnv->pConsole->GetCVar("sys_physics_enable_MT") : nullptr)
++				pPhysSync->Set(m_nSavedPhysSync);
++			m_bPhysSyncOverridden = false;
++		}
+ 
+ 		m_bTimeStepOverridden = false;
+ 	}
+@@ -519,6 +566,7 @@ void CSceneReferredExport::ReleaseRing()
+ 		m_ring[i].pTex.reset();
+ 	}
+ 
++	m_pTexSubFrames.reset();
+ 	m_width = m_height = 0;
+ 	m_pOwner = nullptr;
+ }
+@@ -529,6 +577,8 @@ void CSceneReferredExport::GatherMetadata(SSceneReferredExportMetadata& out) con
+ 	out.renderFrameId = gRenDev ? (int)gRenDev->GetRenderFrameID() : 0;
+ 	out.engineTime = gEnv->pTimer ? gEnv->pTimer->GetCurrTime() : 0.0f;
+ 	out.fps = (CRenderer::CV_r_SceneReferredExportFixedStep > 0.0f) ? (1.0f / CRenderer::CV_r_SceneReferredExportFixedStep) : 0.0f;
++	out.subFrames = IsSubFrameCapture() ? m_subFrames : 1;
++	out.pupilSampling = IsPupilCapture() && m_rtPupil.bActive;
+ 
+ 	// The number that makes the file's absolute scale recoverable. Everything in this pipeline is
+ 	// built on 1.0 = 10 000 cd/m^2, and the pre-exposure destroys that unless the scale it applied
+@@ -641,32 +691,22 @@ CTexture* CSceneReferredExport::BeginFrame(CGraphicsPipeline& pipeline, int widt
+ 		return nullptr;
+ 	}
+ 
+-	// Belt and braces for the m_pOwner claim (research/s8-editor-pipelines.md section 4c item 3):
+-	// the exporter is claimed by the first pipeline that runs while armed, and it must never be a
+-	// preview or a probe bake. The tap's own IsSceneReferredStage(6) gate already keeps them out
+-	// now that it carries the preview gate, but the claim is permanent for the duration of a
+-	// capture and the cost of being sure is one virtual call per frame.
+-	if (!pipeline.IsSceneReferredCapable())
++	if (!ClaimFrame(pipeline, width, height))
+ 		return nullptr;
+ 
+-	if (m_pOwner == nullptr)
+-		m_pOwner = &pipeline;
+-	if (m_pOwner != &pipeline)
+-		return nullptr;
+-
+-	if (width <= 0 || height <= 0)
++	// A sub-frame capture writes one file per N renders: the one whose $HDRTarget BeginSubFrame
++	// has just replaced with the average.
++	if (IsSubFrameCapture() && !m_bSubResolveFrame)
+ 		return nullptr;
+ 
+-	if ((m_width != 0 && m_width != width) || (m_height != 0 && m_height != height))
+-	{
+-		Stop("the resolution changed under the capture");
+-		return nullptr;
+-	}
+-	m_width = width;
+-	m_height = height;
+-
+ 	SRingSlot& slot = m_ring[m_nextSlot];
+ 
++	// A sub-frame capture has no frame rate to keep up with: scene time only moves when the
++	// schedule moves it, so a writer that is still busy is waited for. (A one-render capture
++	// stops instead, below, as it always has.)
++	if (IsSubFrameCapture() && !slot.bIssued && slot.jobState.IsRunning())
++		gEnv->GetJobManager()->WaitForJob(slot.jobState);
++
+ 	// The ring has come round to a slot whose download has not been consumed, or whose writer is
+ 	// still going. Either way the machine cannot keep up, and the honest response is to stop.
+ 	if (slot.bIssued)
+@@ -704,6 +744,551 @@ CTexture* CSceneReferredExport::BeginFrame(CGraphicsPipeline& pipeline, int widt
+ 	return slot.pTex;
+ }
+ 
++bool CSceneReferredExport::ClaimFrame(CGraphicsPipeline& pipeline, int width, int height)
++{
++	// Belt and braces for the m_pOwner claim (research/s8-editor-pipelines.md section 4c item 3):
++	// the exporter is claimed by the first pipeline that runs while armed, and it must never be a
++	// preview or a probe bake. The tap's own IsSceneReferredStage(6) gate already keeps them out
++	// now that it carries the preview gate, but the claim is permanent for the duration of a
++	// capture and the cost of being sure is one virtual call per frame.
++	if (!pipeline.IsSceneReferredCapable())
++		return false;
++
++	if (m_pOwner == nullptr)
++		m_pOwner = &pipeline;
++	if (m_pOwner != &pipeline)
++		return false;
++
++	if (width <= 0 || height <= 0)
++		return false;
++
++	if ((m_width != 0 && m_width != width) || (m_height != 0 && m_height != height))
++	{
++		Stop("the resolution changed under the capture");
++		return false;
++	}
++	m_width = width;
++	m_height = height;
++	return true;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Sub-frame accumulation (MotionBlurDofSpec.md P4).
++// ---------------------------------------------------------------------------------------------
++
++void CSceneReferredExport::ResetSubFrames()
++{
++	m_subFrames = 1;
++	m_bSubLatched = false;
++	m_fSubStep = 0.0f;
++	m_fSubLongStep = 0.0f;
++	m_fSubWarmStep = 0.0f;
++	m_subRunIn = 0;
++	m_subCycle = 0;
++	m_subWarmup = 0;
++	m_bSubOpenShutter = false;
++	m_fSubGranule = 0.0f;
++	m_subIdealTime = 0.0;
++	m_subGranules = 0;
++	m_subCycleBase = 0;
++	m_fSubPlannedStep = 0.0f;
++	m_fRtSubWeight = 0.0f;
++	m_fSubWeightSum = 0.0f;
++	m_subSchedNext = 0;
++	m_subOffPlan = 0;
++	m_rtSubStep = -1;
++	m_fRtSubMotionScale = 0.0f;
++	m_subAccumulated = 0;
++	m_bSubResolveFrame = false;
++
++	m_bPupil = false;
++	m_pupilOrder.clear();
++	m_bPupilStateLogged = false;
++	m_bPupilFlawNotice = false;
++	m_rtLens = SLensPupil();
++	m_bRtLensFresh = false;
++	m_mainPupil = SPupilSample();
++	m_rtPupil = SPupilSample();
++}
++
++bool CSceneReferredExport::LatchSubFrames()
++{
++	ICVar* pFixedStep = gEnv->pConsole->GetCVar("t_FixedStep");
++	ICVar* pSmoothing = gEnv->pConsole->GetCVar("t_Smoothing");
++	ICVar* pPhysSync = gEnv->pConsole->GetCVar("sys_physics_enable_MT");
++	ICVar* pGranularity = gEnv->pConsole->GetCVar("p_time_granularity");
++	const float fFrame = CRenderer::CV_r_SceneReferredExportFixedStep;
++	if (!pFixedStep || fFrame <= 0.0f)
++	{
++		Stop("sub-frames need a frame time and r_SceneReferredExportFixedStep is 0");
++		return false;
++	}
++
++	// The camera's shutter, in seconds, as it publishes it for the file's metadata. Without a
++	// Cinematic Camera the motion blur cvar is the only shutter there is.
++	float fShutter = GetBusParam("Global_User_CamShutter");
++	const bool bCameraShutter = fShutter > 0.0f;
++	if (!bCameraShutter)
++		fShutter = 1.0f / max(CRenderer::CV_r_MotionBlurShutterSpeed, 1e-6f);
++
++	// An exposure cannot outlast its own frame. Said out loud and refused, because the other
++	// answer - quietly clamping - writes a take whose blur disagrees with its metadata.
++	if (fShutter > fFrame * 1.001f)
++	{
++		string reason;
++		reason.Format("the shutter (1/%.4g s) is open for longer than one frame (1/%.4g s) - "
++		              "shorten the shutter or lower the frame rate", 1.0f / fShutter, 1.0f / fFrame);
++		Stop(reason.c_str());
++		return false;
++	}
++	fShutter = min(fShutter, fFrame);
++
++	// The shortest step physics will take, which puts a ceiling on N. Steps are whole granules of
++	// physics time (see m_fSubGranule), and the main thread's physics update (CSystem::Update)
++	// does nothing at all with a frame of 0.1 ms or less - with steps of one and two granules a
++	// body falls at three quarters of its speed. So every step is longer than that by at least a
++	// granule: 0.2 ms with the default granule, 100 steps in a 1/50 s shutter and no more.
++	const float kPhysicsIgnores = 0.0001f;
++	m_fSubGranule = pGranularity ? max(pGranularity->GetFVal(), 0.0f) : 0.0f;
++	const float fShortest = kPhysicsIgnores + max(m_fSubGranule, 1e-5f);
++	{
++		const int nMax = max((int)(fShutter / fShortest + 0.01f), 1);
++		if (m_subFrames > nMax)
++		{
++			CryLogAlways("[EXR] sub-frames: %d renders do not fit a 1/%.4g s shutter - physics does not take "
++			             "a step shorter than %.3g ms. Using %d.", m_subFrames, 1.0f / fShutter,
++			             fShortest * 1000.0f, nMax);
++			m_subFrames = nMax;
++		}
++		if (m_subFrames < 2)
++		{
++			Stop("the shutter is too short for sub-frames - it holds a single step of physics time");
++			return false;
++		}
++	}
++
++	m_fSubStep = fShutter / (float)m_subFrames;
++
++	// The cycle. After the long step come run-in renders that are not summed: a physics body is
++	// drawn one frame behind the step that moved it, so the long step shows up in ITS picture one
++	// render late, and with it a motion vector a whole closed shutter long. Two run-in renders
++	// put the long step behind everything that lags by up to two frames. They cost closed time,
++	// so a shutter that is open for nearly the whole frame gets fewer, and one that is open for
++	// all of it needs none: there is no long step then.
++	m_bSubOpenShutter = true;
++	m_subRunIn = 0;
++	m_fSubLongStep = m_fSubStep;
++	for (int nRunIn = kSubFrameRunIn; nRunIn >= 0; --nRunIn)
++	{
++		const float fLong = fFrame - m_fSubStep * (float)(m_subFrames + nRunIn);
++		if (fLong >= fShortest)
++		{
++			m_bSubOpenShutter = false;
++			m_subRunIn = nRunIn;
++			m_fSubLongStep = fLong;
++			break;
++		}
++	}
++	if (m_bSubOpenShutter)
++		m_fSubLongStep = m_fSubStep = fFrame / (float)m_subFrames;
++	m_subCycle = m_bSubOpenShutter ? m_subFrames : (1 + m_subRunIn + m_subFrames);
++
++	// Pupil sampling: which point of the set render i of a frame is taken through. The set is
++	// ordered across the opening, so taking it in order would sweep the lens from one side to the
++	// other while the shutter is open and shear everything that moves. Nor may the order have a
++	// rhythm of its own: the renders are not weighted alike (their steps are 3 or 4 granules of
++	// physics time, in a pattern that repeats every few renders), and an order with a period -
++	// a constant stride through a radical inverse set is one - puts the heavier renders on one
++	// side of the lens. A fixed shuffle, the same for every take with this N.
++	m_pupilOrder.clear();
++	if (m_bPupil)
++	{
++		const auto hash = [](uint32 i)
++		{
++			i = (i + 1u) * 0x9E3779B1u;
++			i ^= i >> 15;
++			i *= 0x85EBCA6Bu;
++			i ^= i >> 13;
++			i *= 0xC2B2AE35u;
++			i ^= i >> 16;
++			return i;
++		};
++		m_pupilOrder.resize(m_subFrames);
++		for (int i = 0; i < m_subFrames; ++i)
++			m_pupilOrder[i] = (uint16)i;
++		std::sort(m_pupilOrder.begin(), m_pupilOrder.end(), [&hash](uint16 a, uint16 b) { return hash(a) < hash(b); });
++	}
++
++	// The warm-up lasts (N - 1/2) steps in all. With the cycle above that puts the first summed
++	// render half a step past "one frame after this call", and as each render blurs half a step
++	// either side of itself, the exposure runs from exactly one frame after this call for exactly
++	// one shutter - whatever N is. Fewer frames of it when they would be shorter than a granule.
++	const float fWarmTotal = m_fSubStep * ((float)m_subFrames - 0.5f);
++	m_subWarmup = clamp_tpl((int)(fWarmTotal / fShortest), 1, kSubFrameWarmup);
++	m_fSubWarmStep = fWarmTotal / (float)m_subWarmup;
++
++	// t_Smoothing replaces the frame time with a quarter second running mean, which is harmless
++	// on a constant step and flattens this schedule completely.
++	if (pSmoothing && !m_bSmoothingOverridden)
++	{
++		m_nSavedSmoothing = pSmoothing->GetIVal();
++		pSmoothing->Set(0);
++		m_bSmoothingOverridden = true;
++	}
++	if (pPhysSync && !m_bPhysSyncOverridden)
++	{
++		m_nSavedPhysSync = pPhysSync->GetIVal();
++		pPhysSync->Set(0);
++		m_bPhysSyncOverridden = true;
++	}
++
++	m_subIdealTime = 0.0;
++	m_subGranules = 0;
++	m_subCycleBase = 0;
++	m_subOffPlan = 0;
++	m_subSchedNext = -m_subWarmup;
++	PlanSubFrameStep(m_subSchedNext);
++	m_bSubLatched = true;
++
++	if (m_bSubOpenShutter)
++	{
++		CryLogAlways("[EXR] sub-frames: %d renders %.4f ms apart, the shutter (%s) is open for the whole "
++		             "frame of 1/%.4g s", m_subFrames, m_fSubStep * 1000.0f,
++		             bCameraShutter ? "the camera's" : "r_MotionBlurShutterSpeed", 1.0f / fFrame);
++	}
++	else
++	{
++		CryLogAlways("[EXR] sub-frames: %d renders %.4f ms apart over a 1/%.4g s shutter (%s), a step of "
++		             "%.4f ms and %d run-in render%s between frames of 1/%.4g s - %d renders per file",
++		             m_subFrames, m_fSubStep * 1000.0f, 1.0f / fShutter,
++		             bCameraShutter ? "the camera's" : "r_MotionBlurShutterSpeed",
++		             m_fSubLongStep * 1000.0f, m_subRunIn, (m_subRunIn == 1) ? "" : "s", 1.0f / fFrame, m_subCycle);
++	}
++	return true;
++}
++
++float CSceneReferredExport::SubFrameStepLength(int nPos) const
++{
++	return (nPos < 0) ? m_fSubWarmStep : ((nPos == 0) ? m_fSubLongStep : m_fSubStep);
++}
++
++void CSceneReferredExport::PlanSubFrameStep(int nPos)
++{
++	m_subIdealTime += (double)SubFrameStepLength(nPos);
++
++	float fStep = SubFrameStepLength(nPos);
++	if (m_fSubGranule > 0.0f)
++	{
++		// The granule nearest the ideal time. For the short steps of a cycle "ideal" is counted
++		// from where the cycle's long step ended up, not from the start of the take: the frame
++		// time is not a whole number of granules, so against the take's own clock the pattern of
++		// 3 and 4 granule steps would begin somewhere else in every output frame, and with it the
++		// weights of the renders. Each render's weight then belongs to its place in the frame -
++		// what an anti-aliasing offset or a point of the pupil is weighted with never changes
++		// from one file to the next. The long step still lands on the take's clock, so the error
++		// does not accumulate and a take is exactly frames / fps long.
++		int64 nGranules;
++		if (nPos >= 1)
++			nGranules = m_subCycleBase + (int64)floor((double)nPos * (double)m_fSubStep / (double)m_fSubGranule + 0.5);
++		else
++			nGranules = (int64)floor(m_subIdealTime / (double)m_fSubGranule + 0.5);
++		// Never nothing: a step of 0 is t_FixedStep's way of saying "not fixed".
++		nGranules = max(nGranules, m_subGranules + 1);
++		if (nPos <= 0)
++			m_subCycleBase = nGranules;
++		fStep = (float)((double)(nGranules - m_subGranules) * (double)m_fSubGranule);
++		m_subGranules = nGranules;
++	}
++
++	m_fSubPlannedStep = fStep;
++	if (ICVar* pFixedStep = gEnv->pConsole->GetCVar("t_FixedStep"))
++		pFixedStep->Set(fStep);
++}
++
++void CSceneReferredExport::SyncSubFrames()
++{
++	m_rtSubStep = -1;
++	m_fRtSubWeight = 0.0f;
++	m_fRtSubMotionScale = 0.0f;
++
++	// The frame just submitted was filled through m_mainPupil. Both are cleared on every path
++	// that leaves early: a camera must never stay off the lens axis after the capture has let go.
++	const SPupilSample pupilSubmitted = m_mainPupil;
++	m_mainPupil = SPupilSample();
++	m_rtPupil = SPupilSample();
++	// A lens that was not published during the frame the render thread just finished is no lens:
++	// the depth of field stage did not run, or ran without the lens model.
++	const bool bLensFresh = m_bRtLensFresh;
++	m_bRtLensFresh = false;
++
++	if (!IsSubFrameCapture() || !gEnv->pConsole || !gEnv->pTimer)
++		return;
++
++	if (!m_bSubLatched)
++	{
++		// Nothing is published on this sync: the frame just submitted was simulated before the
++		// schedule existed.
++		LatchSubFrames();
++		return;
++	}
++
++	// Which of the N summed renders a position in the cycle is (-1: none of them).
++	const auto summedIndex = [this](int nPos)
++	{
++		if (nPos < 0)
++			return -1;
++		return m_bSubOpenShutter ? nPos : max(nPos - 1 - m_subRunIn, -1);
++	};
++
++	// 1. The frame that was just simulated and submitted: did the engine give it the step the
++	// plan had for it? Checked rather than assumed, because the sum is only an exposure if every
++	// render in it sits where the plan put it, and a frame that does not is invisible afterwards.
++	const int   nStep = m_subSchedNext;
++	const float fStepDone = m_fSubPlannedStep;
++	const float fPlanned = fStepDone * gEnv->pTimer->GetTimeScale();
++	// The UI timer: the same number as the game timer's, and still there while the game is
++	// paused - a paused scene is a legitimate thing to capture.
++	const float fActual = gEnv->pTimer->GetFrameTime(ITimer::ETIMER_UI);
++	if (fabs_tpl(fActual - fPlanned) > fPlanned * 1e-3f + 1e-7f)
++	{
++		if (nStep >= 0 || ++m_subOffPlan > kSubFrameMaxOffPlan)
++		{
++			string reason;
++			reason.Format("the time step did not follow the sub-frame schedule (%.4f ms planned, "
++			              "%.4f ms happened) - is the game paused, or is something else writing "
++			              "t_FixedStep?", fPlanned * 1000.0f, fActual * 1000.0f);
++			Stop(reason.c_str());
++			return;
++		}
++
++		// Still warming up: the first frames after arming are allowed to be anything. Start the
++		// warm-up again.
++		m_subIdealTime = 0.0;
++		m_subGranules = 0;
++		m_subCycleBase = 0;
++		m_subSchedNext = -m_subWarmup;
++		PlanSubFrameStep(m_subSchedNext);
++		return;
++	}
++
++	// 2. The next frame, which the timer will read t_FixedStep for when it starts.
++	int nNext = nStep + 1;
++	if (nNext >= m_subCycle)
++		nNext = 0;
++	PlanSubFrameStep(nNext);
++	m_subSchedNext = nNext;
++
++	// 3. What the render thread renders until the next sync. With a render thread that is the
++	// frame just submitted; without one every command has already run, and the next thing to be
++	// rendered is the frame the step was just set for.
++	const bool  bRenderThread = gRenDev && gRenDev->m_pRT && gRenDev->m_pRT->IsMultithreaded();
++	const int   nRendered = bRenderThread ? nStep : nNext;
++	const float fRenderedStep = bRenderThread ? fStepDone : m_fSubPlannedStep;
++	m_rtSubStep = summedIndex(nRendered);
++	// A render stands for the stretch of time its own step covered, and on the physics grid the
++	// steps are not all alike (1.25 ms is 1.2 and 1.3 in turn): each is weighted by its length.
++	m_fRtSubWeight = fRenderedStep / (m_fSubStep * (float)m_subFrames);
++	// Every summed render, and the run-in ones before it, were simulated with a short step, and
++	// the gap each has to cover is that same step. (The render after the long step is not
++	// summed, so what it blurs is seen by nobody.)
++	m_fRtSubMotionScale = 1.0f;
++
++	// 4. The point of the pupil the next frame is filled through, and the one the render thread's
++	// frame was.
++	if (m_bPupil)
++	{
++		const int nNextSummed = summedIndex(nNext);
++		if (bLensFresh)
++			m_mainPupil = PlanPupilSample(nNextSummed);
++		m_rtPupil = bRenderThread ? pupilSubmitted : m_mainPupil;
++
++		// Said once, at the first render that is summed: by then the lens has had the whole
++		// warm-up to turn up.
++		if (nNextSummed == 0 && !m_bPupilStateLogged)
++		{
++			m_bPupilStateLogged = true;
++			if (m_mainPupil.bActive)
++			{
++				CryLogAlways("[EXR] pupil sampling: %d points of the aperture, a blur radius of %.2f%% of the "
++				             "picture width at infinity, focus at %.2f m; each render keeps %.0f%% of the depth of field",
++				             m_subFrames, m_mainPupil.lens.fInfinityRadius * 50.0f, m_mainPupil.lens.fFocusDistance,
++				             m_mainPupil.fResidual * 100.0f);
++			}
++			else
++			{
++				CryLogAlways("[EXR] pupil sampling: no Lens Model depth of field reached the capture - the "
++				             "renders are not moved, and the file has whatever depth of field the picture has");
++			}
++		}
++	}
++}
++
++CSceneReferredExport::SPupilSample CSceneReferredExport::PlanPupilSample(int nSummed)
++{
++	SPupilSample sample;
++	if (nSummed < 0 || nSummed >= m_subFrames || (int)m_rtLensPoints.size() != m_subFrames || (int)m_pupilOrder.size() != m_subFrames)
++		return sample;
++	if (m_rtLens.fInfinityRadius <= 0.0f || m_rtLens.fFocusDistance <= 0.0f)
++		return sample;
++
++	// N points stand for the whole opening, so each stands for 1 / N of its area: a disc of
++	// 1 / sqrt(N) of the radius, which is the depth of field the render keeps. The points are
++	// pulled in by the same amount, or the opening would grow by the radius of its own samples.
++	const int nPoint = m_pupilOrder[nSummed];
++	sample.fResidual = 1.0f / sqrt_tpl((float)m_subFrames);
++	sample.vPointOnPupil = m_rtLensPoints[nPoint];
++	sample.vPoint = sample.vPointOnPupil * (1.0f - sample.fResidual);
++	sample.lens = m_rtLens;
++	sample.bActive = true;
++	return sample;
++}
++
++int CSceneReferredExport::GetPupilPointCount(const CGraphicsPipeline& pipeline) const
++{
++	if (!IsPupilCapture() || (m_pOwner != nullptr && m_pOwner != &pipeline))
++		return 0;
++	return m_subFrames;
++}
++
++void CSceneReferredExport::PublishLensPupil(const SLensPupil& lens, const Vec2* pPoints, int nPoints)
++{
++	m_rtLens = lens;
++	m_rtLensPoints.assign(pPoints, pPoints + nPoints);
++	m_bRtLensFresh = true;
++}
++
++bool CSceneReferredExport::GetPupilRender(const CGraphicsPipeline& pipeline, SPupilRender& out) const
++{
++	out = SPupilRender();
++	if (!IsPupilCapture() || !m_rtPupil.bActive || m_pOwner != &pipeline)
++		return false;
++	out.fResidual = m_rtPupil.fResidual;
++	return true;
++}
++
++bool CSceneReferredExport::ClaimPupilFlawNotice()
++{
++	if (m_bPupilFlawNotice)
++		return false;
++	m_bPupilFlawNotice = true;
++	return true;
++}
++
++void CSceneReferredExport::ApplyPupilSample(const CGraphicsPipeline* pPipeline, CCamera& cam) const
++{
++	if (!m_mainPupil.bActive || !IsPupilCapture() || m_pOwner != pPipeline)
++		return;
++	if (!gRenDev || !gRenDev->m_pRT || !gRenDev->m_pRT->IsMainThread())
++		return;
++
++	const SLensPupil& lens = m_mainPupil.lens;
++
++	// A camera moved by p in the lens plane, with the focus plane held still, shifts a point at
++	// depth d by P00 * p * (1 / focus - 1 / d) in units of half the picture width - the same way
++	// as p for what lies behind the focus plane. At infinity that has to be the lens's blur
++	// radius, which fixes p; taking P00 from the camera itself makes the size agree with the
++	// post-process depth of field whatever the field of view was derived from.
++	// The points are in the gather's tap space, x to the right and y down the picture. A tap is
++	// where the gather READS: the far layer's pixel takes light from tap * radius beside it, so a
++	// far point's light lands at minus the tap - and that is where this render has to put it.
++	// Moving the camera right moves a far point right, moving it up (the camera's z) moves it up
++	// the picture, which is minus y. What is nearer than the focus plane comes out point-mirrored
++	// against that, as it does through a real lens; the gather itself uses one orientation on
++	// both sides of focus, so a mask or a cat-eye clip agrees with it behind focus and is turned
++	// by half a turn in front.
++	const float fTanHalfX = tanf(cam.GetFov() * 0.5f) * cam.GetProjRatio();
++	const float fMetres = lens.fInfinityRadius * fTanHalfX * lens.fFocusDistance;
++	const float fRight = -m_mainPupil.vPoint.x / max(lens.fSqueeze, 1.0f) * fMetres;
++	const float fUp = m_mainPupil.vPoint.y * fMetres;
++
++	cam.SetMatrix(cam.GetMatrix() * Matrix34::CreateTranslationMat(Vec3(fRight, 0.0f, fUp)));
++
++	// The frustum window slides the other way on the near plane, by the camera's move scaled
++	// down from the focus plane to the near plane.
++	const float fToNear = -cam.GetNearPlane() / lens.fFocusDistance;
++	cam.SetAsymmetry(cam.GetAsymL() + fRight * fToNear, cam.GetAsymR() + fRight * fToNear,
++	                 cam.GetAsymB() + fUp * fToNear, cam.GetAsymT() + fUp * fToNear);
++}
++
++bool CSceneReferredExport::BeginSubFrame(CGraphicsPipeline& pipeline, int width, int height, SSubFrameStep& out)
++{
++	out = SSubFrameStep();
++
++	if (!IsSubFrameCapture())
++		return false;
++	if (!ClaimFrame(pipeline, width, height))
++		return false;
++
++	m_bSubResolveFrame = false;
++
++	const int nStep = m_rtSubStep;
++	if (nStep < 0)
++		return false;
++
++	// A step only counts when every step before it is in the same sum. The main thread stops the
++	// capture when time leaves the plan; this is the other half - a frame that was simulated but
++	// never reached this pipeline. Stopping is the exporter's answer to every hole.
++	if (nStep != 0 && nStep != m_subAccumulated)
++	{
++		Stop("a render of the frame in progress never reached the capture - the sum would have a hole in it");
++		return false;
++	}
++
++	if (!CTexture::IsTextureExist(m_pTexSubFrames) || m_pTexSubFrames->GetWidth() != width || m_pTexSubFrames->GetHeight() != height)
++	{
++		// fp32: sixteen or more fp16 frames summed in fp16 would lose the low bits of every one of
++		// them to the running total. One full resolution target, only while a sub-frame capture is
++		// armed.
++		string name;
++		name.Format("$SceneReferredSubFrames%s", pipeline.GetUniqueIdentifierName().c_str());
++		m_pTexSubFrames = CTexture::GetOrCreateRenderTarget(name.c_str(), width, height, Clr_Transparent, eTT_2D,
++		                                                    FT_NOMIPS | FT_DONT_STREAM | FT_USAGE_RENDERTARGET, eTF_R32G32B32A32F);
++		if (!CTexture::IsTextureExist(m_pTexSubFrames))
++		{
++			m_pTexSubFrames.reset();
++			Stop("could not create the sub-frame accumulation target");
++			return false;
++		}
++	}
++
++	m_subAccumulated = nStep + 1;
++	m_fSubWeightSum = ((nStep == 0) ? 0.0f : m_fSubWeightSum) + m_fRtSubWeight;
++
++	out.pAccum = m_pTexSubFrames;
++	out.fWeight = m_fRtSubWeight;
++	out.fResolve = (m_fSubWeightSum > 0.0f) ? (1.0f / m_fSubWeightSum) : 1.0f;
++	out.bFirst = (nStep == 0);
++	out.bResolve = (nStep == m_subFrames - 1);
++	// The whole capture sums one way: a frame whose renders were only partly moved (the lens
++	// model went away half way) still has to divide by what it accumulated.
++	out.bPupil = m_bPupil;
++	if (m_bPupil && m_rtPupil.bActive)
++		out.vPupil = Vec4(m_rtPupil.vPointOnPupil.x, m_rtPupil.vPointOnPupil.y, m_rtPupil.lens.fCatEyeOffset, m_rtPupil.lens.fBarrel);
++	m_bSubResolveFrame = out.bResolve;
++	return true;
++}
++
++bool CSceneReferredExport::GetSubFrameJitter(const CGraphicsPipeline& pipeline, Vec2& vSample) const
++{
++	if (!IsSubFrameCapture() || m_rtSubStep < 0)
++		return false;
++	if (m_pOwner != nullptr && m_pOwner != &pipeline)
++		return false;
++
++	// Halton (2, 3), from index 1: any N of them cover the pixel evenly, and the set is the same
++	// in every output frame because the index is the step.
++	const auto radicalInverse = [](int nIndex, int nBase)
++	{
++		float fResult = 0.0f;
++		float fDigit = 1.0f / (float)nBase;
++		for (int i = nIndex; i > 0; i /= nBase, fDigit /= (float)nBase)
++			fResult += fDigit * (float)(i % nBase);
++		return fResult;
++	};
++	vSample = Vec2(radicalInverse(m_rtSubStep + 1, 2) - 0.5f, radicalInverse(m_rtSubStep + 1, 3) - 0.5f);
++	return true;
++}
++
+ void CSceneReferredExport::EndFrame()
+ {
+ 	if (m_state == eState_Idle)
+@@ -922,6 +1507,11 @@ bool CSceneReferredExport::ConsumeSlot(SRingSlot& slot)
+ 	a.push_back(SExrAttribute::Float("rec/engineTime", md.engineTime));
+ 	if (md.fps > 0.0f)
+ 		a.push_back(SExrAttribute::Float("rec/fps", md.fps));
++	// Only on files that are an average: a single render keeps the header it always had.
++	if (md.subFrames > 1)
++		a.push_back(SExrAttribute::Int("rec/subFrames", md.subFrames));
++	if (md.pupilSampling)
++		a.push_back(SExrAttribute::Int("rec/pupilSampling", 1));
+ 	a.push_back(SExrAttribute::Float("rec/exposureScale", md.exposureScale));
+ 	a.push_back(SExrAttribute::Float("rec/whiteBalance_K", md.whiteBalanceK));
+ 	a.push_back(SExrAttribute::Float("rec/whiteBalance_tint", md.whiteBalanceTint));
+@@ -972,6 +1562,8 @@ void CSceneReferredExport::Shutdown()
+ {
+ 	m_state = eState_Idle;
+ 	SetFixedStep(false);
++	ResetSubFrames();
++	m_pTexSubFrames.reset();
+ 
+ 	for (int i = 0; i < kRingSize; ++i)
+ 	{
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.h
+index 4786d09f..acb8fde8 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/SceneReferredExport.h
+@@ -50,7 +50,7 @@ struct SSceneReferredExportMetadata
+ 	SSceneReferredExportMetadata()
+ 		: focalLength(0.0f), tStop(0.0f), iso(0.0f), shutterAngle(0.0f), shutterTime(0.0f)
+ 		, nd(0.0f), whiteBalanceK(0.0f), whiteBalanceTint(0.0f), ev100(0.0f), exposureScale(1.0f)
+-		, frameIndex(0), renderFrameId(0), engineTime(0.0f), fps(0.0f)
++		, frameIndex(0), renderFrameId(0), engineTime(0.0f), fps(0.0f), subFrames(1)
+ 	{}
+ 
+ 	string cameraName;
+@@ -98,6 +98,12 @@ struct SSceneReferredExportMetadata
+ 	int    renderFrameId;
+ 	float  engineTime;
+ 	float  fps;
++
++	//! How many renders were averaged into the file. 1 = an ordinary single render.
++	int    subFrames;
++
++	//! The renders were taken through different points of the aperture.
++	bool   pupilSampling = false;
+ };
+ 
+ //! The capture. One at a time, global, and owned by whichever graphics pipeline's tone map runs
+@@ -145,6 +151,115 @@ public:
+ 	//! Shut everything down - called when the pipeline that owns the capture goes away.
+ 	void Shutdown();
+ 
++	// ---- sub-frame accumulation (MotionBlurDofSpec.md P4) ----
++	//
++	// With r_SceneReferredExportSubFrames N > 1 one output frame of a sequence is N renders,
++	// spread over the time the shutter is open and averaged ahead of the half resolution
++	// downsample, so that bloom, the glare family, the tone map and the tap above all run once, on
++	// the average. The main thread owns the time. One output frame is a cycle of renders: one
++	// after a LONG step that skips the closed part of the shutter, then a few run-in renders and
++	// the N that are summed, all a step of shutter / N apart. Only the last N are summed, because
++	// not everything on screen moves with the step of the frame it is drawn in - a physics body
++	// is drawn one frame behind - and the long step has to be out of every object's history
++	// before the sum starts. The render thread is told which render it is on and does the sum.
++
++	//! True while a sequence with more than one render per output frame is armed.
++	bool IsSubFrameCapture() const { return m_state == eState_Sequence && m_subFrames > 1; }
++
++	//! MAIN THREAD, from CRenderer::SyncMainWithRender(), where the render thread is parked. Checks
++	//! the step the frame just submitted was simulated with against the plan, sets t_FixedStep for
++	//! the next frame, and publishes the step the render thread is about to render.
++	void SyncSubFrames();
++
++	//! What the owner pipeline does with the frame it is rendering.
++	struct SSubFrameStep
++	{
++		CTexture* pAccum = nullptr;  //!< the fp32 sum
++		float     fWeight = 0.0f;    //!< this render's share: its time step over shutter, about 1 / N
++		float     fResolve = 1.0f;   //!< 1 / (the weights of all N), for the copy back
++		//! A pupil capture: the sum carries its own weight in alpha and is divided by it. xy = this
++		//! render's point of the pupil, z = cat-eye offset at the frame corner, w = barrel radius.
++		bool      bPupil = false;
++		Vec4      vPupil = Vec4(0.0f, 0.0f, 0.0f, 1e6f);
++		bool      bFirst = false;    //!< step 0: overwrite the sum instead of adding to it
++		bool      bResolve = false;  //!< step N-1: the average goes back into $HDRTarget
++	};
++
++	//! Render thread, once per frame, after motion blur. False when this frame adds nothing.
++	bool BeginSubFrame(CGraphicsPipeline& pipeline, int width, int height, SSubFrameStep& out);
++
++	//! Render thread. The sub-pixel offset of the render in progress, in pixels, -0.5..0.5. The
++	//! same N offsets every output frame, so the anti-aliasing converges inside a frame and does
++	//! not flicker between frames.
++	bool GetSubFrameJitter(const CGraphicsPipeline& pipeline, Vec2& vSample) const;
++
++	//! Render thread. The step in progress, 0..N-1, for anything that wants a phase which advances
++	//! inside an output frame and repeats in the next (the lens model's tap rotation). -1 when no
++	//! sub-frame is being rendered.
++	int  GetSubFramePhase() const { return IsSubFrameCapture() ? m_rtSubStep : -1; }
++
++	//! Render thread. Motion blur's exposure over time step ratio for the render in progress: each
++	//! render only has to cover the gap to its neighbour, shutter / N, which is the step every
++	//! summed render and the ones just before it were simulated with - so the ratio is 1, and it
++	//! is given here because the timer cannot be trusted with it: read from the render thread it
++	//! is already one frame on.
++	bool GetSubFrameMotionScale(float& fScale) const
++	{
++		if (!IsSubFrameCapture() || m_fRtSubMotionScale <= 0.0f)
++			return false;
++		fScale = m_fRtSubMotionScale;
++		return true;
++	}
++
++	// ---- pupil sampling (MotionBlurDofSpec.md 7.4) ----
++	//
++	// With r_SceneReferredExportPupil the N renders of an output frame also differ in where on
++	// the aperture they are taken from. The camera is moved inside the lens opening and given an
++	// off-centre frustum that keeps the focus plane where it was - the pair the stereo renderer
++	// uses for an eye, so everything that draws already understands it. The depth of field stage
++	// says what the lens is (render thread), the sync turns that into the next render's point
++	// (main thread, render thread parked), and the render view applies it to the camera it is
++	// handed for that render - and to the previous frame's camera too, so that the motion vectors
++	// compare two moments through the SAME point of the lens and carry no parallax.
++
++	//! What the depth of field stage knows about the lens.
++	struct SLensPupil
++	{
++		//! Radius of the blur of a point at infinity, in units of half the picture width.
++		float fInfinityRadius = 0.0f;
++		float fFocusDistance = 0.0f;  //!< metres
++		float fSqueeze = 1.0f;        //!< anamorphic: the blur is this much narrower than tall
++		float fCatEyeOffset = 0.0f;   //!< barrel centre offset at the frame corner, pupil radii
++		float fBarrel = 1e6f;         //!< barrel radius, pupil radii
++	};
++
++	//! True while a capture that samples the pupil is armed.
++	bool IsPupilCapture() const { return IsSubFrameCapture() && m_bPupil; }
++
++	//! Render thread, depth of field stage. How many points of the pupil the capture wants from
++	//! this pipeline every frame; 0 when it wants none.
++	int  GetPupilPointCount(const CGraphicsPipeline& pipeline) const;
++
++	//! Render thread, depth of field stage, every frame the lens model runs: the lens and N points
++	//! spread evenly over its opening, in pupil radii, x to the right and y DOWN the picture (the
++	//! space of the gather taps), before the anamorphic squeeze.
++	void PublishLensPupil(const SLensPupil& lens, const Vec2* pPoints, int nPoints);
++
++	//! Render thread. What the render in progress was taken through.
++	struct SPupilRender
++	{
++		float fResidual = 1.0f;  //!< scale of the depth of field this render still needs
++	};
++	bool GetPupilRender(const CGraphicsPipeline& pipeline, SPupilRender& out) const;
++
++	//! Render thread. True once per capture, for the one line that says which lens flaws a pupil
++	//! capture leaves out.
++	bool ClaimPupilFlawNotice();
++
++	//! MAIN THREAD, from CRenderView when it is handed the camera of a frame (and the previous
++	//! frame's): move it to the point of the pupil the frame being filled is taken through.
++	void ApplyPupilSample(const CGraphicsPipeline* pPipeline, CCamera& cam) const;
++
+ private:
+ 	CSceneReferredExport();
+ 
+@@ -191,6 +306,17 @@ private:
+ 	bool ConsumeSlot(SRingSlot& slot);
+ 	void GatherMetadata(SSceneReferredExportMetadata& out) const;
+ 	void SetFixedStep(bool bEnable);
++	//! The checks both BeginFrame and BeginSubFrame make before a pipeline may touch the capture:
++	//! it can run the scene-referred path, it is (or becomes) the owner, and the resolution has not
++	//! changed under the capture.
++	bool ClaimFrame(CGraphicsPipeline& pipeline, int width, int height);
++	//! Main thread. Reads the shutter and the frame time and fixes the two step lengths.
++	bool LatchSubFrames();
++	//! Main thread. Moves the ideal schedule on by the step of a cycle position and sets
++	//! t_FixedStep to that step, rounded to the physics time grid.
++	void PlanSubFrameStep(int nPos);
++	float SubFrameStepLength(int nPos) const;
++	void ResetSubFrames();
+ 	//! Arm the one-per-capture sidecars - the .cdl and the two curve files. Called from both
+ 	//! arming paths.
+ 	void ArmCdlSidecar();
+@@ -240,13 +366,108 @@ private:
+ 
+ 	SRingSlot             m_ring[kRingSize];
+ 
+-	//! t_FixedStep and the lens-model jitter phase, saved on arm and put back on disarm. Nothing
+-	//! else locks frame time outside the editor's CryMovie path, so a sequence captured in game
+-	//! mode has no cadence at all unless the capture sets it itself.
++	//! t_FixedStep, the lens-model jitter phase and the TAA projection jitter pattern, saved on
++	//! arm and put back on disarm. Nothing else locks frame time outside the editor's CryMovie
++	//! path, so a sequence captured in game mode has no cadence at all unless the capture sets
++	//! it itself.
+ 	bool                  m_bTimeStepOverridden;
+ 	float                 m_fSavedFixedStep;
+-	int                   m_nSavedJitter;
+-
++	float                 m_fSavedJitter;
++	int                   m_nSavedTAAPattern;
++
++	// ---- sub-frames ----
++
++	//! N, latched on arm. 1 on every path that existed before sub-frames did.
++	int                   m_subFrames = 1;
++
++	//! Main thread. The step lengths in seconds, fixed by LatchSubFrames() on the first sync after
++	//! arming (the shutter comes off the post effect bus, which the arming console command must
++	//! not read while the render thread runs).
++	bool                  m_bSubLatched = false;
++	float                 m_fSubStep = 0.0f;      //!< shutter / N
++	float                 m_fSubLongStep = 0.0f;  //!< frame - (N + run-in) * shutter / N
++	float                 m_fSubWarmStep = 0.0f;
++	//! Renders between the long step's own and the first summed one. 2 when the closed part of
++	//! the shutter has room for them, fewer when it has not.
++	int                   m_subRunIn = 0;
++	//! Renders per output frame: 1 + run-in + N. Just N when the shutter is open for the whole
++	//! frame - then there is no long step and every render is summed.
++	int                   m_subCycle = 0;
++	bool                  m_bSubOpenShutter = false;
++	//! The position in the cycle planned for the frame t_FixedStep is currently set for. Negative
++	//! while warming up: a few frames before the first cycle, so that it does not start on a frame
++	//! that was simulated with whatever step was there before the capture. Their length is chosen
++	//! so that the first exposure starts exactly one frame after the schedule was fixed, for every
++	//! N - which is what lets a 16 render take be laid over a 128 render one.
++	int                   m_subSchedNext = 0;
++	int                   m_subOffPlan = 0;
++	int                   m_subWarmup = 0;        //!< frames of warm-up, at most kSubFrameWarmup
++	//! The physics world rounds every step to a multiple of p_time_granularity (0.1 ms), so a
++	//! step of 0.156 ms is simulated as 0.2 and a body falls 28% too fast for as long as the
++	//! shutter is open. Every step handed to the timer is therefore a whole number of granules:
++	//! the ideal schedule runs in m_subIdealTime and each step is the distance to the nearest
++	//! granule, so the error never accumulates and a take is exactly frames / fps long.
++	float                 m_fSubGranule = 0.0f;
++	double                m_subIdealTime = 0.0;
++	int64                 m_subGranules = 0;
++	//! Where the long step of the cycle in progress ended, in granules: the origin its short
++	//! steps are rounded from, so that their lengths are the same in every output frame.
++	int64                 m_subCycleBase = 0;
++	float                 m_fSubPlannedStep = 0.0f;  //!< what t_FixedStep is set to right now
++	bool                  m_bSmoothingOverridden = false;
++	int                   m_nSavedSmoothing = 1;
++	//! sys_physics_enable_MT, held at 0: physics is stepped by the main thread, inside the frame
++	//! and with exactly the frame's step. The physics thread cannot be used here. It finishes a
++	//! step whenever it gets to it, which at a few thousand renders a second is several frames
++	//! late and never the same number twice; and when a step takes longer to compute than the
++	//! time it stands for - any step of a fraction of a millisecond in a level with real physics
++	//! in it - it decides it is overloaded and takes a step of 20 ms instead, which throws every
++	//! body a whole frame forward in the middle of an exposure.
++	bool                  m_bPhysSyncOverridden = false;
++	int                   m_nSavedPhysSync = 0;
++
++	//! Written by the main thread inside the sync, read by the render thread until the next one.
++	int                   m_rtSubStep = -1;
++	float                 m_fRtSubWeight = 0.0f;
++	float                 m_fRtSubMotionScale = 0.0f;
++
++	//! Render thread. How many steps of the current output frame are in the sum, so that an
++	//! average is only ever written back when all N of them are; and whether the frame in progress
++	//! is the one that carries the average (the only one the tap writes).
++	int                   m_subAccumulated = 0;
++	float                 m_fSubWeightSum = 0.0f;
++	bool                  m_bSubResolveFrame = false;
++	_smart_ptr<CTexture>  m_pTexSubFrames;
++
++	// ---- pupil sampling ----
++
++	//! One render's point of the pupil, with the lens as it was when the point was chosen.
++	struct SPupilSample
++	{
++		bool       bActive = false;
++		Vec2       vPoint = Vec2(0.0f, 0.0f);  //!< pupil radii, gather tap space, already pulled in by the residual
++		//! The same point before it was pulled in: the place on the whole opening the render stands
++		//! for, which is what the barrel clip has to be asked about - or the rim of the opening,
++		//! the part a barrel hides first, would never be reached by any point.
++		Vec2       vPointOnPupil = Vec2(0.0f, 0.0f);
++		float      fResidual = 1.0f;
++		SLensPupil lens;
++	};
++	SPupilSample PlanPupilSample(int nSummed);
++
++	bool                  m_bPupil = false;        //!< latched on arm
++	std::vector<uint16>   m_pupilOrder;            //!< which point render i takes: a fixed shuffle
++	bool                  m_bPupilStateLogged = false;
++	bool                  m_bPupilFlawNotice = false;
++	//! Written by the render thread while it renders, read by the main thread inside the sync.
++	SLensPupil            m_rtLens;
++	std::vector<Vec2>     m_rtLensPoints;
++	bool                  m_bRtLensFresh = false;
++	//! Main thread: what the frame being filled is taken through.
++	SPupilSample          m_mainPupil;
++	//! Written inside the sync, read by the render thread: what the frame it renders was taken
++	//! through.
++	SPupilSample          m_rtPupil;
+ };
+ 
+ //! The job payload. Owns its pixels; the job frees it.
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/StandardGraphicsPipeline.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/StandardGraphicsPipeline.cpp
+index 40b12f3f..cb335bad 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/StandardGraphicsPipeline.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/StandardGraphicsPipeline.cpp
+@@ -311,6 +311,11 @@ void CStandardGraphicsPipeline::ExecuteHDRPostProcessing()
+ 	if (GetStage<CSnowStage>()->IsStageActive(m_renderingFlags))
+ 		GetStage<CSnowStage>()->Execute();
+ 
++	// The EXR capture's sub-frame sum (MotionBlurDofSpec.md P4). Here and nowhere else: after
++	// the last pass that belongs to one instant of time, and ahead of the first one that should
++	// only ever see the finished exposure. A single branch unless a sub-frame capture is armed.
++	GetStage<CToneMappingStage>()->ExecuteSubFrameAccumulation();
++
+ 	// Half resolution downsampling
+ 	if (GetStage<CAutoExposureStage>()->IsStageActive(m_renderingFlags) ||
+ 	    GetStage<CBloomStage>()->IsStageActive(m_renderingFlags) ||
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.cpp
+index 84c55297..a127ece2 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.cpp
+@@ -737,6 +737,85 @@ void CToneMappingStage::Execute()
+ 	m_pColorChartTex = pColorChartTex; // Keep a ref count on color chart to make sure it is destroyed after m_passToneMapping
+ }
+ 
++void CToneMappingStage::ExecuteSubFrameAccumulation()
++{
++	CSceneReferredExport& exporter = CSceneReferredExport::Get();
++	if (!exporter.IsSubFrameCapture() || !CRendererResources::IsSceneReferredStage(6))
++	{
++		if (m_bSubFramePassesBound)
++		{
++			// The capture is over. Let go of the accumulation target, or it stays allocated for as
++			// long as this stage lives.
++			CFullscreenPass* const passes[] = { &m_passSubFrameFirst, &m_passSubFrameAdd, &m_passSubFrameResolve };
++			for (CFullscreenPass* pPass : passes)
++			{
++				pPass->SetRenderTarget(0, nullptr);
++				pPass->SetTexture(0, CRendererResources::s_ptexBlack);
++			}
++			m_bSubFramePassesBound = false;
++			++m_subFrameGeneration;
++		}
++		return;
++	}
++
++	CTexture* pHDRTarget = m_graphicsPipelineResources.m_pTexHDRTarget;
++
++	CSceneReferredExport::SSubFrameStep step;
++	if (!exporter.BeginSubFrame(m_graphicsPipeline, pHDRTarget->GetWidth(), pHDRTarget->GetHeight(), step))
++		return;
++
++	PROFILE_LABEL_SCOPE("SCENE_REFERRED_EXPORT_SUBFRAME");
++
++	m_bSubFramePassesBound = true;
++
++	// One shader three ways: this render scaled by its share and written over the sum (the first
++	// render of a frame), the same added to it, and the sum copied back, divided by the shares it
++	// holds.
++	// A capture that samples the pupil sums the same way with two more shaders: every render is
++	// also weighted per pixel by whether its point of the pupil clears the lens barrel there (the
++	// cat-eye), the weight is summed in alpha, and the copy back divides by it.
++	enum { eTech_Plain = 0, eTech_PupilSum, eTech_PupilResolve };
++	const Vec4 vSize(1.0f / (float)pHDRTarget->GetWidth(), 1.0f / (float)pHDRTarget->GetHeight(), 0.0f, 0.0f);
++
++	const auto execute = [this, &step, &vSize](CFullscreenPass& pass, CTexture* pSrc, CTexture* pDst, bool bAdd, int nTech, float fScale)
++	{
++		if (pass.IsDirty(pSrc->GetTextureID(), pDst->GetTextureID(), m_subFrameGeneration, nTech))
++		{
++			static CCryNameTSCRC techPlain("SceneReferredSubFrame");
++			static CCryNameTSCRC techPupilSum("SceneReferredSubFramePupil");
++			static CCryNameTSCRC techPupilResolve("SceneReferredSubFramePupilResolve");
++			const CCryNameTSCRC& techSubFrame = (nTech == eTech_PupilSum) ? techPupilSum : ((nTech == eTech_PupilResolve) ? techPupilResolve : techPlain);
++			pass.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			pass.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			pass.SetTechnique(CShaderMan::s_shHDRPostProcess, techSubFrame, 0);
++			pass.SetRenderTarget(0, pDst);
++			pass.SetState(bAdd ? (GS_NODEPTHTEST | GS_BLSRC_ONE | GS_BLDST_ONE) : GS_NODEPTHTEST);
++			pass.SetTexture(0, pSrc);
++		}
++
++		static CCryNameR subFrameParamsName("SubFrameParams");
++		static CCryNameR subFramePupilName("SubFramePupil");
++		pass.BeginConstantUpdate();
++		if (nTech != eTech_PupilResolve)
++			pass.SetConstant(subFrameParamsName, Vec4(fScale, 0.0f, vSize.x, vSize.y), eHWSC_Pixel);
++		if (nTech == eTech_PupilSum)
++			pass.SetConstant(subFramePupilName, step.vPupil, eHWSC_Pixel);
++		pass.Execute();
++	};
++
++	const int nSumTech = step.bPupil ? eTech_PupilSum : eTech_Plain;
++	if (step.bFirst)
++		execute(m_passSubFrameFirst, pHDRTarget, step.pAccum, false, nSumTech, step.fWeight);
++	else
++		execute(m_passSubFrameAdd, pHDRTarget, step.pAccum, true, nSumTech, step.fWeight);
++
++	// The last render of the output frame: from here on this frame IS the average. Everything
++	// below the call site - the downsamples, auto exposure, bloom, the glare family, the tone map
++	// and the export tap - sees it and nothing else.
++	if (step.bResolve)
++		execute(m_passSubFrameResolve, step.pAccum, pHDRTarget, false, step.bPupil ? eTech_PupilResolve : eTech_Plain, step.fResolve);
++}
++
+ void CToneMappingStage::ExecuteDebug()
+ {
+ 	FUNCTION_PROFILER_RENDERER();
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.h
+index 34712897..4cb46924 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/ToneMapping.h
+@@ -15,12 +15,21 @@ public:
+ 		: CGraphicsPipelineStage(graphicsPipeline)
+ 		, m_passToneMapping(&graphicsPipeline)
+ 		, m_passFixedExposureToneMapping(&graphicsPipeline)
+-		, m_passExportNegativeCopy(&graphicsPipeline) {}
++		, m_passExportNegativeCopy(&graphicsPipeline)
++		, m_passSubFrameFirst(&graphicsPipeline)
++		, m_passSubFrameAdd(&graphicsPipeline)
++		, m_passSubFrameResolve(&graphicsPipeline) {}
+ 
+ 	void Execute();
+ 	void ExecuteDebug();
+ 	void ExecuteFixedExposure(CTexture* pColorTex, CTexture* pDepthTex);
+ 
++	//! The EXR capture's sub-frame sum (MotionBlurDofSpec.md P4): adds $HDRTarget to the fp32
++	//! accumulation target and, on the last render of an output frame, writes the average back.
++	//! Runs after motion blur and ahead of the half resolution downsample. Returns at once unless
++	//! a capture with r_SceneReferredExportSubFrames > 1 is armed.
++	void ExecuteSubFrameAccumulation();
++
+ 	void DisplayDebugInfo();
+ 
+ 	//! r_HDRDebug 1: what the skybox's authored lux turns into in cd/m^2 by the time the renderer
+@@ -47,6 +56,16 @@ private:
+ 	//! no pass at all - it is a second render target on the tone map itself.
+ 	CStretchRectPass     m_passExportNegativeCopy;
+ 
++	//! The sub-frame sum: the same shader with and without additive blending (step 0 overwrites,
++	//! so the target never needs a clear), and the copy that puts the average back.
++	CFullscreenPass      m_passSubFrameFirst;
++	CFullscreenPass      m_passSubFrameAdd;
++	CFullscreenPass      m_passSubFrameResolve;
++	//! The passes hold a reference to the fp32 target for as long as it is bound, so they are
++	//! unbound when the capture is over; the generation makes them set up again for the next one.
++	bool                 m_bSubFramePassesBound = false;
++	int                  m_subFrameGeneration = 0;
++
+ 	//! What the sun-shaft atmospheric condition resolved to on the LAST Execute(), kept so that
+ 	//! r_HDRDebug 1 reports the numbers the frame was actually drawn with rather than recomputing
+ 	//! them from state that may have moved. Reset every Execute(); all zero / unity means the
+diff --git a/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.cpp b/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.cpp
+index 28e7f8b2..3182cc16 100644
+--- a/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.cpp
++++ b/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.cpp
+@@ -877,6 +877,23 @@ void CCinematicCameraComponent::ApplyDOF()
+ 		m_bDofParamsSaved = true;
+ 	}
+ 
++	// Gather v2 goes with the lens model. Asked for once and not held every frame, so typing
++	// r_DepthOfFieldGatherMethod 0 while the camera drives compares the two.
++	if (ICVar* pGather = gEnv->pConsole->GetCVar("r_DepthOfFieldGatherMethod"))
++	{
++		if (m_dof.bLensModelDof && !m_bDofGatherMethodSet)
++		{
++			m_savedDofGatherMethod = pGather->GetIVal();
++			pGather->Set(1);
++			m_bDofGatherMethodSet = true;
++		}
++		else if (!m_dof.bLensModelDof && m_bDofGatherMethodSet)
++		{
++			pGather->Set(m_savedDofGatherMethod);
++			m_bDofGatherMethodSet = false;
++		}
++	}
++
+ 	gEnv->p3DEngine->SetPostEffectParam("Dof_Active",             0.0f);
+ 	gEnv->p3DEngine->SetPostEffectParam("Dof_User_Active",        1.0f);
+ 	gEnv->p3DEngine->SetPostEffectParam("Dof_User_FocusDistance", (float)m_lens.focusDistance);
+@@ -952,6 +969,13 @@ void CCinematicCameraComponent::ApplyDOF()
+ 
+ void CCinematicCameraComponent::RestoreDOF()
+ {
++	if (m_bDofGatherMethodSet)
++	{
++		if (ICVar* pGather = gEnv->pConsole->GetCVar("r_DepthOfFieldGatherMethod"))
++			pGather->Set(m_savedDofGatherMethod);
++		m_bDofGatherMethodSet = false;
++	}
++
+ 	if (!m_bDofParamsSaved)
+ 		return;
+ 
+@@ -1340,6 +1364,17 @@ void CCinematicCameraComponent::ApplyFilmGrain()
+ // The renderer's motion blur exposure window is 1 / r_MotionBlurShutterSpeed, so pointing
+ // that cvar at the camera shutter closes the physics gap where shutter affected brightness
+ // but not blur. 1/50 at 25 fps is the classic 180 degree look.
++//
++// Two stock limits stand between that window and the picture, and both are lifted while the
++// camera drives:
++// - r_MotionBlurCameraMotionScale (default 0.2) is not a strength, it is a cap on the length
++//   of the camera blur: 0.2 of the 1/20 screen tile, about 19 px at 1080p, which a 1/50
++//   shutter reaches on any ordinary pan. 1 gives camera motion the same reach as objects.
++// - r_MotionBlurMaxViewDist (default 16 m) is the distance past which an object no longer
++//   registers its previous matrix, so anything farther blurs as if it stood still.
++static const float kCineMBCameraMotionScale = 1.0f;
++static const float kCineMBMaxViewDist = 100.0f;
++
+ void CCinematicCameraComponent::ApplyMotionBlur()
+ {
+ 	if (!CanDriveRenderState())
+@@ -1356,10 +1391,26 @@ void CCinematicCameraComponent::ApplyMotionBlur()
+ 	if (pShutter == nullptr || pMode == nullptr)
+ 		return;
+ 
++	ICVar* pCamScale = gEnv->pConsole->GetCVar("r_MotionBlurCameraMotionScale");
++	ICVar* pMaxDist = gEnv->pConsole->GetCVar("r_MotionBlurMaxViewDist");
++	ICVar* pMethod = gEnv->pConsole->GetCVar("r_MotionBlurMethod");
++
+ 	if (!m_bMBParamsSaved)
+ 	{
+ 		m_savedMBShutter = pShutter->GetFVal();
+ 		m_savedMBMode = pMode->GetIVal();
++		// The v2 filter is asked for once, here, and not held every frame: typing
++		// r_MotionBlurMethod 0 while the camera drives compares the two.
++		if (pMethod && !m_bMBMethodSet)
++		{
++			m_savedMBMethod = pMethod->GetIVal();
++			pMethod->Set(1);
++			m_bMBMethodSet = true;
++		}
++		if (pCamScale)
++			m_savedMBCamScale = pCamScale->GetFVal();
++		if (pMaxDist)
++			m_savedMBMaxViewDist = pMaxDist->GetFVal();
+ 		m_bMBParamsSaved = true;
+ 	}
+ 
+@@ -1369,6 +1420,12 @@ void CCinematicCameraComponent::ApplyMotionBlur()
+ 	const float shutter = (float)max((int)m_body.shutterDenominator, 1);
+ 	if (fabs_tpl(pShutter->GetFVal() - shutter) > 0.01f)
+ 		pShutter->Set(shutter);
++
++	// Raised, never lowered: a larger value typed into the console stays.
++	if (pCamScale && pCamScale->GetFVal() < kCineMBCameraMotionScale)
++		pCamScale->Set(kCineMBCameraMotionScale);
++	if (pMaxDist && pMaxDist->GetFVal() < kCineMBMaxViewDist)
++		pMaxDist->Set(kCineMBMaxViewDist);
+ }
+ 
+ // Blackbody colour via the Tanner-Helland fit (input Kelvin, output linear-ish 0..1 RGB).
+@@ -3223,6 +3280,13 @@ void CCinematicCameraComponent::RestoreViewfinder()
+ 
+ void CCinematicCameraComponent::RestoreMotionBlur()
+ {
++	if (m_bMBMethodSet)
++	{
++		if (ICVar* pMethod = gEnv->pConsole->GetCVar("r_MotionBlurMethod"))
++			pMethod->Set(m_savedMBMethod);
++		m_bMBMethodSet = false;
++	}
++
+ 	if (!m_bMBParamsSaved)
+ 		return;
+ 
+@@ -3230,6 +3294,10 @@ void CCinematicCameraComponent::RestoreMotionBlur()
+ 		pShutter->Set(m_savedMBShutter);
+ 	if (ICVar* pMode = gEnv->pConsole->GetCVar("r_MotionBlur"))
+ 		pMode->Set(m_savedMBMode);
++	if (ICVar* pCamScale = gEnv->pConsole->GetCVar("r_MotionBlurCameraMotionScale"))
++		pCamScale->Set(m_savedMBCamScale);
++	if (ICVar* pMaxDist = gEnv->pConsole->GetCVar("r_MotionBlurMaxViewDist"))
++		pMaxDist->Set(m_savedMBMaxViewDist);
+ 	m_bMBParamsSaved = false;
+ }
+ 
+diff --git a/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.h b/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.h
+index e8b64c4b..2b300f66 100644
+--- a/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.h
++++ b/Code/CryPlugins/CinematicCamera/Module/CinematicCameraComponent.h
+@@ -1464,6 +1464,10 @@ private:
+ 	// Lens model (DofLensModelSpec.md): the switch plus the three quantities the stock focus
+ 	// range path never carried.
+ 	float m_savedDofLensModel = 0.f;
++	// r_DepthOfFieldGatherMethod, switched to 1 with the lens model. Not part of the baselines
++	// ClearSavedBaselines() drops: a second save would take the 1 set here for the user's value.
++	int   m_savedDofGatherMethod = 0;
++	bool  m_bDofGatherMethodSet = false;
+ 	float m_savedDofLensFocal = 50.f;
+ 	float m_savedDofSensorWidth = 36.f;
+ 	float m_savedDofSphericalAberration = 0.f;
+@@ -1580,10 +1584,15 @@ private:
+ 	bool   m_bBokehShapeTexPushed = false;
+ 	bool   m_bSpriteBokehSaved = false;
+ 
+-	// Motion blur saved cvars (r_MotionBlurShutterSpeed / r_MotionBlur)
+-	float m_savedMBShutter    = 250.f;
+-	int   m_savedMBMode       = 0;
+-	bool  m_bMBParamsSaved    = false;
++	// Motion blur saved cvars (r_MotionBlurShutterSpeed / r_MotionBlur /
++	// r_MotionBlurCameraMotionScale / r_MotionBlurMaxViewDist / r_MotionBlurMethod)
++	float m_savedMBShutter     = 250.f;
++	int   m_savedMBMode        = 0;
++	int   m_savedMBMethod      = 0;
++	bool  m_bMBMethodSet       = false;  // kept through ClearSavedBaselines(), like the gather method
++	float m_savedMBCamScale    = 0.2f;
++	float m_savedMBMaxViewDist = 16.f;
++	bool  m_bMBParamsSaved     = false;
+ 
+ 	// Diffraction streak saved params (HDR_Streaks_*). Unknown to an unmodified renderer,
+ 	// where the reads return 0 and the writes are silently dropped.
+diff --git a/Code/CryPlugins/CinematicCamera/SceneReferredResearch.md b/Code/CryPlugins/CinematicCamera/SceneReferredResearch.md
+index d6958106..de0029e7 100644
+--- a/Code/CryPlugins/CinematicCamera/SceneReferredResearch.md
++++ b/Code/CryPlugins/CinematicCamera/SceneReferredResearch.md
+@@ -2001,7 +2001,10 @@ with `m_vProjMatrixSubPixoffset = Vec2(0,0)` (`:111`) unless that mask matches (
+ shipped configuration TAA is a pure reprojection blur with no sub-pixel sampling — it cannot
+ resolve a sub-pixel highlight at all, only smear it.
+ 
+-**And in the editor there is no temporal pass at all.** `PostAA.cpp:556-560`:
++**And in the editor the mode comes from a different cvar.** (Corrected 2026-12: this section
++used to say the editor has no temporal pass at all. That describes the default of
++`r_AntialiasingModeEditor` only; the cvar is not limited to 0/1 and the editor is routinely run
++with SMAA 2TX or TSAA.) `PostAA.cpp:556-560`:
+ 
+ ```cpp
+ // TODO: Support temporal AA in the editor
+@@ -2010,9 +2013,21 @@ if (aaMode && gcpRendD3D->IsEditorMode())
+     aaMode = 1U << (eAT_SMAA_1X * CRenderer::CV_r_AntialiasingModeEditor);
+ ```
+ 
+-with `r_AntialiasingModeEditor` default **1** (`Common/RendererCVars.cpp:1513-1515`) and
+-`eAT_SMAA_1X == 1` (`Common/Renderer.h:23`), so the editor forces `eAT_SMAA_1X_MASK` — purely
+-spatial SMAA. `CalculateJitterOffsets` applies the same override (`PostAA.cpp:116-117`). Any
++with `eAT_SMAA_1X == 1` (`Common/Renderer.h:23`), so the line is `1 << r_AntialiasingModeEditor`
++and `CalculateJitterOffsets` applies the same override (`PostAA.cpp:116-117`):
++
++| `r_AntialiasingModeEditor` | Editor mode | Projection jitter | History |
++| --- | --- | --- | --- |
++| 0 | none | no | no |
++| 1 (default, `Common/RendererCVars.cpp`) | SMAA 1X | no | no |
++| 2 | SMAA 1TX | no | yes |
++| 3 | SMAA 2TX | yes | yes |
++| 4 | TSAA | yes | yes |
++
++`IsEditorMode()` is `gEnv->IsEditor()`, so all of Sandbox, Ctrl+G game mode included, reads this
++cvar; the launcher reads `r_AntialiasingMode`. The history format and the mip bias follow
++`r_AntialiasingMode` alone, so TSAA in the editor needs both cvars at 4. At the default the
++editor is purely spatial SMAA, and only then does the following hold: any
+ flicker behaviour observed in the editor viewport is therefore *not* the shipped game-mode
+ behaviour, and vice versa.
+ 
+@@ -2187,6 +2202,7 @@ rather than going through `GetHDRFormat`), or anything in SVOGI.
+ 13. **Whether `PS_HDR_RANGE_ADAPT_MAX`** (`FXConstantDefs.cfi:106`, currently 1.0) is a safe
+     shader-side lever for the ~20 forward/transparent sites it already reaches. It is plumbed but
+     has never been exercised at a non-unity value in this tree, so its correctness is untested.
+-14. **Whether the editor's forced `eAT_SMAA_1X`** (`PostAA.cpp:559-560`,
+-    `// TODO: Support temporal AA in the editor`) matters for ccam work, which is largely
+-    editor-driven: any temporal behaviour tuned in the viewport will differ in game mode.
++14. **Whether the editor's AA mode** (`PostAA.cpp:559-560`, taken from
++    `r_AntialiasingModeEditor`: SMAA 1X at the default 1, SMAA 2TX at 3, TSAA at 4) matters for
++    ccam work, which is largely editor-driven: temporal behaviour tuned in the viewport matches
++    game mode only when both AA cvars name the same mode.
+diff --git a/Code/CryPlugins/CinematicCamera/SceneReferredSpec.md b/Code/CryPlugins/CinematicCamera/SceneReferredSpec.md
+index 4d678b84..3309ef6e 100644
+--- a/Code/CryPlugins/CinematicCamera/SceneReferredSpec.md
++++ b/Code/CryPlugins/CinematicCamera/SceneReferredSpec.md
+@@ -302,8 +302,11 @@ sensor/film model; Program Monitor.
+ 6. Capture is 8-bit from the back buffer; `WriteTIF` is the only float writer.
+ 7. Volumetric fog and SVOGI are off by default but carry scale-dependent machinery; per D13 they
+    are exercised on, not avoided.
+-8. Editor viewport forces SMAA_1X (no temporal pass) — temporal behaviour must be judged in game
+-   mode.
++8. The editor takes its AA mode from `r_AntialiasingModeEditor`, not from `r_AntialiasingMode`
++   (`PostAA.cpp`, `aaMode = 1 << r_AntialiasingModeEditor`): 0 none, 1 SMAA 1X (the default, no
++   temporal pass), 2 SMAA 1TX, 3 SMAA 2TX, 4 TSAA. Only the default is spatial; in everyday use
++   the editor runs SMAA 2TX or TSAA, with projection jitter and a history. The history format and
++   the mip bias follow `r_AntialiasingMode` alone, so TSAA in the editor needs both cvars at 4.
+ 9. Probes are BC6UH (unsigned) with no compensating multiplier; the tint hook double-applies.
+ 
+ ---
+diff --git a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+index 4ca52e21..a3288dd7 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
++++ b/Code/CryPlugins/CinematicCamera/docs/ConsoleReference.md
+@@ -85,7 +85,8 @@ pre-ODT buffer to tap.
+ A **sequence** sets `t_FixedStep` (see `r_SceneReferredExportFixedStep`) and freezes the lens
+ model's jitter phase (`r_DepthOfFieldLensModelJitter 2`) for its duration, restoring both on stop.
+ A single frame leaves them alone. If the readback or the disk falls behind, the capture stops and
+-says so rather than dropping a frame.
++says so rather than dropping a frame. With `r_SceneReferredExportSubFrames` above 1 each file is
++the average of several renders spread over the shutter.
+ 
+ What is written is decided by the four `r_SceneReferredExport*` cvars below, all latched at the
+ moment the capture starts. The full procedure, the metadata list and the Resolve/OCIO round trip
+@@ -373,6 +374,85 @@ Two existing cvars change what they mean while the switch is on:
+ | Default | 0.0333 (30 fps) |
+ | Purpose | The frame time a capturing **sequence** forces; `t_FixedStep` is saved on start and restored on stop. Outside the editor nothing else locks frame time - `capture_frames` does not, whatever its name suggests - so without this a sequence is one file per rendered frame at whatever rate the machine managed, and N frames is not N/fps seconds. An EXR sequence is a timed artefact or it cannot be conformed. 0 = leave `t_FixedStep` alone and accept that the result has no cadence. |
+ 
++### r_SceneReferredExportSubFrames
++
++| | |
++| --- | --- |
++| Default | 1 |
++| Purpose | How many renders a capturing **sequence** averages into one file. 1 = one render per file, as before. With N > 1 the N renders are spread evenly over the time the camera shutter is open and averaged in linear ACEScg, after motion blur and before bloom, the glare family and the tone map, which then run once on the average. Motion blur becomes an integral over the shutter (rotation, curved paths, shadows, reflections and particles included), and because every render carries its own sub-pixel offset the file is anti-aliased - a one-render EXR has no anti-aliasing at all, its tap sits ahead of PostAA. Latched when the capture starts; `rec_CaptureEXRFrame` ignores it. |
++
++What it does to the session while it runs, all restored on stop:
++
++- **Time.** `t_FixedStep` changes every frame: `shutter / N` between the renders of one file, one
++  long step over the closed part of the shutter, and three renders after that long step which are
++  not summed (a physics body is drawn one frame behind the step that moved it, so the long step
++  must be out of every object's history before the sum starts). A file therefore costs N + 3
++  renders, and exactly `r_SceneReferredExportFixedStep` of scene time. `t_Smoothing` is held at 0,
++  and so is `sys_physics_enable_MT`: physics is stepped by the main thread, because the physics
++  thread answers a step that takes longer to compute than the time it stands for with a step of
++  20 ms, which throws every body forward in the middle of an exposure.
++- **Step size.** Every step is a whole number of physics time granules (`p_time_granularity`,
++  0.1 ms), because the physics world rounds each step to that and would otherwise run fast or
++  slow. 1.25 ms becomes 1.2 and 1.3 in turn, each render weighted by its own step, and the
++  pattern is the same in every file. No step is shorter than 0.2 ms: the main thread's physics
++  update does nothing with a frame of 0.1 ms or less. N is therefore limited to
++  `shutter / 0.2 ms` - 100 at 1/50 s, 20 at 1/250 s - and lowered with a log line if asked for
++  more.
++- **Shutter.** The Cinematic Camera's Shutter Denominator; without a camera,
++  `1 / r_MotionBlurShutterSpeed`. A shutter longer than the frame is refused. A shutter as long
++  as the frame has no closed part and costs exactly N renders.
++- **Motion blur.** Each render blurs over its own step only, to close the gap to the next one. With
++  the camera's motion blur off the renders are summed as they are, which shows as N separate
++  copies on anything that moves more than a pixel per step.
++- **Jitter.** The projection offset and the lens model's tap phase step with the render and repeat
++  in every file, so both converge inside a file and do not flicker from file to file.
++
++The capture **stops and says why** when the time step it finds is not the one it planned - the
++game was paused by something that also stops the timer, or something else writes `t_FixedStep`
++(a TrackView sequence with a TimeWarp or FixedTimeStep track does, every frame).
++
++Not covered: effects that advance per rendered frame rather than per second - SVOGI updates,
++temporal filters, the depth of field focus smoother - run N + 3 times as often per second of scene
++time. Depth of field is the real-time gather in every render unless
++[`r_SceneReferredExportPupil`](#r_scenereferredexportpupil) is on.
++
++### r_SceneReferredExportPupil
++
++| | |
++| --- | --- |
++| Default | 0 |
++| Purpose | Depth of field of a sub-frame capture by sampling the aperture. 0 = every render keeps the real-time depth of field. 1 = each of the N renders of `r_SceneReferredExportSubFrames` is taken through its own point of the lens opening, so the average is an integral over the lens: what is behind a blurred foreground is seen, edges have no gather artefacts, and the blur is not limited by the gather's reach. Latched when the capture starts; does nothing with one render per file. |
++
++Needs the Cinematic Camera's Lens Model depth of field: focal length, aperture, focus distance and
++sensor come from it, and the blur has the size the real-time path gives the same lens. Without it
++the capture says so in the log and the renders are not moved.
++
++- **How.** The camera is moved inside the lens opening and given an off-centre frustum that keeps
++  the focus plane where it was - what the stereo renderer does for an eye. The previous frame's
++  camera is moved to the same point, so the motion vectors carry no parallax. Culling, shadows and
++  recursive passes keep the camera on the lens axis.
++- **Points.** N points spread evenly over the opening, through the same mappings as the gather's
++  taps: the iris polygon with its blade count, curvature and rotation, or the shape mask. The same
++  set in every file, in a fixed shuffled order, so that a point's place in time says nothing about
++  its place on the lens.
++- **What each render keeps.** A depth of field of `1 / sqrt(N)` of the size, which is the disc one
++  point stands for; it closes the gaps between the N copies. At 16 points that is a quarter, at 64
++  an eighth. Use 64 or more for a large blur; 16 is already free of the gather's edge artefacts.
++- **Cat-eye.** Applied in the sum: a render counts at a pixel as far as its point of the opening
++  clears the lens barrel there, with the gather's own barrel and field vector. Behind the focus
++  plane the clipped side is the one the real-time path clips; in front of it the blur is
++  point-mirrored, as through a real lens (the real-time gather uses one orientation on both
++  sides). The same holds for a shape mask.
++- **Not sampled.** Coma, astigmatism, spherical and axial chromatic aberration and field curvature
++  are off in such a capture, and the log says so once. Edge softness, the anamorphic squeeze and
++  the sprite bokeh stay.
++- **In the file.** `rec/pupilSampling = 1`.
++
++Limits: an object that is entirely outside the frame is still culled, so a strongly blurred
++foreground does not reach in from beyond the frame edge (the real-time path has the same limit).
++Screen-space effects that read the previous render - reflections, temporal filters - read one
++taken through another point of the lens.
++
+ ### r_ShaftAtmosphereCondition
+ 
+ | | |
+@@ -559,6 +639,108 @@ Driven by the plugin while the component's **Enable Motion Blur** is on: set to
+ `Shutter (1/x s)` denominator (1/50 = the classic 180 degree film look), restored when the
+ camera stops driving. `r_MotionBlur` is set to 2 if it was 0.
+ 
++Two stock limits are lifted for the same time and restored with it, so that a slow shutter
++actually shows: `r_MotionBlurCameraMotionScale` is raised to 1 (default 0.2; it caps the length
++of the camera blur at that fraction of 1/20 of the screen, about 19 px at 1080p), and
++`r_MotionBlurMaxViewDist` is raised to 100 (default 16; objects farther than this many metres
++do not blur). Both are only raised, never lowered: a larger value set from the console stays.
++
++### r_MotionBlurMethod
++
++| | |
++| --- | --- |
++| Default | 0 |
++| Purpose | Motion blur filter: 0 stock, 1 v2. |
++
++Set to 1 by the plugin when the camera starts driving the motion blur and restored with the
++other motion blur cvars. It is set once, not held: type `r_MotionBlurMethod 0` while the camera
++is active to compare with the stock filter.
++
++The v2 filter measures everything in pixels, so both axes blur alike; works on 32 pixel tiles
++that carry a second direction; skips tiles that do not move; keeps a sharp background behind a
++moving object and a sharp object in front of a moving background with a depth tolerance that
++grows with the depth. Its reach is `r_MotionBlurMaxLength`, and `r_MotionBlurCameraMotionScale`
++does not apply to it. `r_MotionBlurQuality` 0 / 1 / 2 takes 6 / 8 / 12 sample pairs per direction.
++
++### r_MotionBlurMaxLength
++
++| | |
++| --- | --- |
++| Default | 0.05 |
++| Purpose | Longest trail of the v2 filter, as a fraction of the picture width (96 px at 1920). |
++
++### r_MotionBlurPostFilter
++
++| | |
++| --- | --- |
++| Default | 1 |
++| Purpose | Small filter after the v2 motion blur that removes the checkerboard of its two sample phases. |
++
++Only mixes pixels that are both blurred; a sharp pixel next to a smear is left as it is. Set to 0
++to see the raw sample pattern.
++
++### r_MotionBlurDebug
++
++| | |
++| --- | --- |
++| Default | 0 |
++| Purpose | Debug views of the v2 filter. |
++
++1 tile class (green uniform, yellow one direction, red two directions, untouched = still),
++2 length of the primary (red) and secondary (green) tile velocity, 3 foreground opacity,
++10 test pattern: every pixel pans horizontally at the full length, 20 test pattern: roll about
++the picture centre, 30 test pattern: only what is nearer than 10 m pans (a moving object over a
++still background), 40 test pattern: only what is farther than 10 m pans (a tracked object over a
++moving background). The test patterns replace the real velocities, so they blur a picture that
++stands still, and they add to a view: 21 shows the tile classes of the roll.
++
++### r_DepthOfFieldGatherMethod
++
++| | |
++| --- | --- |
++| Default | 0 |
++| Purpose | First gather of the Lens Model depth of field: 0 the 11x11 grid kernel, 1 v2. |
++
++The camera sets it to 1 once when Lens Model DOF starts driving and puts the old value back
++when it stops. It is not held every frame, so typing `r_DepthOfFieldGatherMethod 0` while the
++camera is active compares the two. Without the lens model the cvar does nothing.
++
++What v2 does differently: tiles in focus are copied and tiles without foreground skip the near
++loop; the 121 taps are a centre and five rings that read a quarter and an eighth resolution
++level of the layers when the disc is large; blurred background shows around a less blurred
++surface; what lies behind a blurred foreground is filled in; and a disc of up to a pixel and a
++half is drawn at full resolution. The sprites and their energy split are untouched.
++
++### r_DepthOfFieldGatherMaxCoC
++
++| | |
++| --- | --- |
++| Default | 16 |
++| Purpose | Largest circle of confusion the v2 gather reaches, in gather units (about 4 px of radius per unit at 1080p). |
++
++Never below `r_DepthOfFieldLensModelMaxCoC`, at most 32. The stock gather keeps its own cap.
++
++### r_DepthOfFieldGatherFeatures
++
++| | |
++| --- | --- |
++| Default | 31 |
++| Purpose | The parts of the v2 gather, as a sum, for comparing them one at a time. |
++
++1 tile classes, 2 coarser levels of the layers, 4 blurred background around a less blurred
++surface, 8 fill behind a blurred foreground, 16 full resolution kernel for small discs.
++
++### r_DepthOfFieldGatherDebug
++
++| | |
++| --- | --- |
++| Default | 0 |
++| Purpose | Debug views of the v2 gather. |
++
++1 tile class: grey in focus (copied), blue foreground, green background, red added where the
++far circles of a tile differ. 2 what the tile holds as a share of the reach cap: red largest
++near circle, green largest far circle, blue smallest far circle.
++
+ ## Diagnostic
+ 
+ ### r_SceneReferredExrSelfTest
+diff --git a/Code/CryPlugins/CinematicCamera/docs/SceneReferredExport.md b/Code/CryPlugins/CinematicCamera/docs/SceneReferredExport.md
+index 7f11b82a..63410a7e 100644
+--- a/Code/CryPlugins/CinematicCamera/docs/SceneReferredExport.md
++++ b/Code/CryPlugins/CinematicCamera/docs/SceneReferredExport.md
+@@ -69,6 +69,20 @@ back afterwards. A sequence in which every frame carries a different sub-pixel d
+ a picture behind it, and it is indistinguishable from TAA ghosting when someone later tries to work
+ out what went wrong.
+ 
++### Sub-frames: motion blur and anti-aliasing in the file
++
++A file written as above is one render: its motion blur is the real-time filter's and it has no
++anti-aliasing, because the tap sits ahead of PostAA. `r_SceneReferredExportSubFrames N` makes each
++file the average of N renders spread over the camera's shutter, each with its own sub-pixel
++offset. Set it before `rec_CaptureEXR`; 16 is a reasonable start, and anything that moves more
++than a pixel or two between two renders wants more. The capture then takes N + 3 renders per file
++and drives `t_FixedStep` itself, frame by frame; `t_Smoothing` and `sys_physics_enable_MT` are held at 0 and
++all three are restored on stop. With `r_SceneReferredExportPupil 1` every one of those renders is
++also taken through its own point of the lens opening, and the file's depth of field becomes an
++integral over the aperture instead of the real-time gather - see
++[`r_SceneReferredExportPupil`](ConsoleReference.md#r_scenereferredexportpupil). The details and the limits are under
++[`r_SceneReferredExportSubFrames`](ConsoleReference.md#r_scenereferredexportsubframes).
++
+ ### When it stops on its own
+ 
+ If the readback or the writer falls behind, the capture **stops and logs why**. It never drops a
+@@ -440,6 +454,10 @@ This is **not** guarded against today. Do not play an unrelated sequence with a
+ FixedTimeStep track while a capture is armed; if a captured shot's timing looks wrong and nothing
+ else explains it, that is the interaction to suspect.
+ 
++A capture with `r_SceneReferredExportSubFrames` above 1 **is** guarded: it checks every frame's
++time step against its own schedule and stops with a message naming the two numbers as soon as
++they differ.
++
+ ### 7.3 The batch-render dialog: use a Console key, **not** the item's cvar list
+ 
+ TrackView's batch-render dialog lets each render item carry a list of console commands, executed at
+diff --git a/Engine/Shaders/HWScripts/CryFX/DepthOfField.cfx b/Engine/Shaders/HWScripts/CryFX/DepthOfField.cfx
+index 990c4f87..d97c13f0 100644
+--- a/Engine/Shaders/HWScripts/CryFX/DepthOfField.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/DepthOfField.cfx
+@@ -1950,10 +1950,446 @@ technique Dof
+   }
+ }
+ 
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Gather v2 (r_DepthOfFieldGatherMethod 1)
++//
++// Lens model only. Replaces the first gather; the downscale, the second iteration, the sprites
++// and their energy split are the same passes as before.
++//
++// - Tiles of 8x8 half resolution pixels carry the largest near circle, the largest far circle
++//   and the smallest far circle that can matter to a pixel of the tile. A tile in focus copies
++//   its pixel, a tile without foreground skips the near loop.
++// - The 121 taps are a centre and five rings (8, 16, 24, 32, 40). The colour layers have two
++//   more levels, a quarter and an eighth, and the level is taken from the ring spacing, so a
++//   large disc is not 121 copies of the source.
++// - Far layer: a pixel first gathers its own disc, as before. Where the tile holds a larger far
++//   circle, a second, sparser gather over that larger disc collects the more blurred background
++//   around the pixel, and it shows through as far as the pixel's own disc is not covered.
++// - Near layer: the taps that miss the foreground are kept as what lies behind it, and replace
++//   the far layer under a foreground pixel.
++/////////////////////////////////////////////////////////////////////////////////////////////////
++
++#define DOFV2_TILE          8
++#define DOFV2_FEAT_CLASSIFY 1
++#define DOFV2_FEAT_MIPS     2
++#define DOFV2_FEAT_SPILL    4
++#define DOFV2_FEAT_FILL     8
++#define DOFV2_FEAT_SMALL    16
++
++// x: half resolution pixels of disc radius per unit of circle of confusion
++// y: reach cap of the gather in units
++// z: feature bits (r_DepthOfFieldGatherFeatures), 0 when v2 is off
++// w: debug view (r_DepthOfFieldGatherDebug)
++float4 vDofV2Params;
++// xy: size of the texture a tile or level pass reads, minus 1; size of the tile texture minus 1
++//     in the gather and the composite
++// z:  tile pass: radius of the dilation in tiles
++// w:  tile pass: how far past its own circle a tap can land (astigmatism, coma)
++float4 vDofV2Tile;
++
++Texture2D<float4> DofV2T_Source : register(t0);
++
++float4 DofV2TilePS(vtxOut IN) : SV_Target0
++{
++	const int2 base = int2(IN.WPos.xy) * DOFV2_TILE;
++	const int2 last = int2(vDofV2Tile.xy);
++
++	float nearMax = 0.0;
++	float farMax = 0.0;
++	float farMin = 1e6;
++
++	[loop]
++	for (int y = 0; y < DOFV2_TILE; ++y)
++	{
++		[loop]
++		for (int x = 0; x < DOFV2_TILE; ++x)
++		{
++			const float2 c = DofV2T_Source.Load(int3(min(base + int2(x, y), last), 0)).rg;
++			nearMax = max(nearMax, c.r);
++			farMax = max(farMax, c.g);
++			farMin = min(farMin, c.g);
++		}
++	}
++
++	return float4(nearMax, farMax, farMin, 0.0);
++}
++
++technique DofV2Tile
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = DofV2TilePS();
++    CullMode = None;
++  }
++}
++
++// A neighbouring tile counts when its circle is large enough to reach this tile.
++float4 DofV2TileDilatePS(vtxOut IN) : SV_Target0
++{
++	const int2 p = int2(IN.WPos.xy);
++	const int2 last = int2(vDofV2Tile.xy);
++	const int R = (int)vDofV2Tile.z;
++	const float pxPerUnit = vDofV2Params.x * vDofV2Tile.w;
++	const float cap = vDofV2Params.y;
++
++	const float4 own = DofV2T_Source.Load(int3(p, 0));
++	float nearMax = own.r;
++	float farMax = own.g;
++
++	[loop]
++	for (int y = -R; y <= R; ++y)
++	{
++		[loop]
++		for (int x = -R; x <= R; ++x)
++		{
++			const float4 t = DofV2T_Source.Load(int3(clamp(p + int2(x, y), 0, last), 0));
++			// Shortest distance between the two tiles in half resolution pixels
++			const float dist = max(length(float2(x, y)) - 1.4143, 0.0) * DOFV2_TILE;
++			if (min(t.r, cap) * pxPerUnit > dist)
++				nearMax = max(nearMax, t.r);
++			if (min(t.g, cap) * pxPerUnit > dist)
++				farMax = max(farMax, t.g);
++		}
++	}
++
++	// The smallest far circle among the tiles the far gather of this tile takes samples from
++	float farMin = own.b;
++	const float reach = min(farMax, cap) * pxPerUnit;
++
++	[loop]
++	for (int v = -R; v <= R; ++v)
++	{
++		[loop]
++		for (int u = -R; u <= R; ++u)
++		{
++			const float dist = max(length(float2(u, v)) - 1.4143, 0.0) * DOFV2_TILE;
++			if (dist < reach)
++				farMin = min(farMin, DofV2T_Source.Load(int3(clamp(p + int2(u, v), 0, last), 0)).b);
++		}
++	}
++
++	return float4(nearMax, farMax, farMin, 0.0);
++}
++
++technique DofV2TileDilate
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = DofV2TileDilatePS();
++    CullMode = None;
++  }
++}
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Coarser levels of the two colour layers. The texels with the largest circles decide the
++// result: a coarse level is only read by taps far from the pixel, and those only count when
++// their circle is large. Equal circles (or none) give the plain average.
++
++Texture2D<float4> DofV2M_Near : register(t0);
++Texture2D<float4> DofV2M_Far  : register(t1);
++
++struct OutDofV2Level
++{
++	float4 Near : SV_Target0;
++	float4 Far  : SV_Target1;
++};
++
++float4 DofV2Reduce(float4 a, float4 b, float4 c, float4 d)
++{
++	const float cMax = max(max(a.a, b.a), max(c.a, d.a));
++	const float4 w = saturate(float4(a.a, b.a, c.a, d.a) * (4.0 / max(cMax, 1e-4)) - 2.0) + 1e-3;
++	return (a * w.x + b * w.y + c * w.z + d * w.w) / dot(w, 1.0);
++}
++
++OutDofV2Level DofV2LevelPS(vtxOut IN)
++{
++	OutDofV2Level OUT;
++
++	const int2 b = int2(IN.WPos.xy) * 2;
++	const int2 last = int2(vDofV2Tile.xy);
++	const int3 p0 = int3(min(b, last), 0);
++	const int3 p1 = int3(min(b + int2(1, 0), last), 0);
++	const int3 p2 = int3(min(b + int2(0, 1), last), 0);
++	const int3 p3 = int3(min(b + int2(1, 1), last), 0);
++
++	OUT.Near = DofV2Reduce(DofV2M_Near.Load(p0), DofV2M_Near.Load(p1), DofV2M_Near.Load(p2), DofV2M_Near.Load(p3));
++	OUT.Far = DofV2Reduce(DofV2M_Far.Load(p0), DofV2M_Far.Load(p1), DofV2M_Far.Load(p2), DofV2M_Far.Load(p3));
++	return OUT;
++}
++
++technique DofV2Level
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = DofV2LevelPS();
++    CullMode = None;
++  }
++}
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++
++Texture2D<float4> DofV2G_Tile  : register(t0);
++Texture2D<float4> DofV2G_Near0 : register(t1);
++Texture2D<float4> DofV2G_Far0  : register(t2);
++Texture2D<float4> DofV2G_Near1 : register(t3);
++Texture2D<float4> DofV2G_Far1  : register(t4);
++Texture2D<float4> DofV2G_Near2 : register(t5);
++Texture2D<float4> DofV2G_Far2  : register(t6);
++SamplerState DofV2G_LCSamp     : register(s0);  //LinearClamp
++
++float4 DofV2FetchNear(int level, float2 tc)
++{
++	if (level == 0)
++		return DofV2G_Near0.SampleLevel(DofV2G_LCSamp, tc, 0);
++	if (level == 1)
++		return DofV2G_Near1.SampleLevel(DofV2G_LCSamp, tc, 0);
++	return DofV2G_Near2.SampleLevel(DofV2G_LCSamp, tc, 0);
++}
++
++float4 DofV2FetchFar(int level, float2 tc)
++{
++	if (level == 0)
++		return DofV2G_Far0.SampleLevel(DofV2G_LCSamp, tc, 0);
++	if (level == 1)
++		return DofV2G_Far1.SampleLevel(DofV2G_LCSamp, tc, 0);
++	return DofV2G_Far2.SampleLevel(DofV2G_LCSamp, tc, 0);
++}
++
++// The level whose texels are about as far apart as the taps. Between two levels the choice is
++// dithered with a noise that only depends on the pixel.
++int DofV2Level(float reachUnits, float ringsToEdge, float noise)
++{
++	const float spacing = reachUnits * vDofV2Params.x / ringsToEdge;
++	const float lod = clamp(log2(max(spacing, 1.0)) - 0.5, 0.0, 2.0);
++	return (int)floor(lod + noise);
++}
++
++pixout_dof DofV2PS(vtxOut IN)
++{
++	pixout_dof OUT = (pixout_dof) 0;
++
++	const int nFeatures = (int)vDofV2Params.z;
++	const int nNumTaps = vDofParamsFocus1.z;
++
++	float2 fCocScale = PS_ScreenSize.zw * 2.0;
++	fCocScale *= max(PS_ScreenSize.x / 1920, PS_ScreenSize.y / 1080) * 4;
++
++	// The field dependent pupil, as in DofPS
++	const float fFieldAspect = PS_ScreenSize.x / max(PS_ScreenSize.y, 1.0);
++	const float2 vField = (IN.baseTC.xy * 2 - 1) * float2(fFieldAspect, 1.0) * rsqrt(fFieldAspect * fFieldAspect + 1.0);
++	const float fFieldR = length(vField);
++	const float2 vFieldU = (fFieldR > 1e-4) ? (vField / fFieldR) : float2(1, 0);
++	const float2 vFieldT = float2(-vFieldU.y, vFieldU.x);
++	const float2 vBarrelC = -vFieldU * (vDofFieldPupil.x * fFieldR);
++	const float fSqueezeS = max(vDofFieldPupil2.x, 1.0);
++	const float fComaK = vDofFieldPupil.z * fFieldR;
++	const float fAstigA = vDofFieldPupil.w * fFieldR * fFieldR;
++	const float fAxialS = vDofAxialChromatic.x;
++
++	const float4 cCenterTapNear = DofV2G_Near0.SampleLevel(DofV2G_LCSamp, IN.baseTC.xy, 0);
++	const float4 cCenterTapFar = DofV2G_Far0.SampleLevel(DofV2G_LCSamp, IN.baseTC.xy, 0);
++	const float fCocFar = cCenterTapFar.w;
++
++	const int2 tileCoord = min(int2(IN.WPos.xy) / DOFV2_TILE, int2(vDofV2Tile.xy));
++	const float4 tile = DofV2G_Tile.Load(int3(tileCoord, 0));
++
++	const float fGatherCap = vDofV2Params.y;
++	const float fNearReach = min(tile.r, fGatherCap);
++	const float fFarReach = min(fCocFar, fGatherCap);
++	const float fFarTileReach = min(tile.g, fGatherCap);
++
++	// Tap jitter, as in DofPS
++	const float2 vPixIGN = IN.baseTC.xy * PS_ScreenSize.xy;
++	float2 fIGNFixed = frac(52.9829189 * frac(float2(0.06711056 * vPixIGN.x + 0.00583715 * vPixIGN.y,
++	                                                 0.06711056 * vPixIGN.y + 0.00583715 * vPixIGN.x)));
++	const float2 fIGN = frac(fIGNFixed + frac(vDofLensModel2.z * float2(0.61803398875, 0.38196601125)));
++	const float fJitAmp = vDofLensModel2.y;
++
++	const bool bMips = (nFeatures & DOFV2_FEAT_MIPS) != 0;
++	const bool bClassify = (nFeatures & DOFV2_FEAT_CLASSIFY) != 0;
++
++	// A quarter of a half resolution pixel: below that every tap lands on the pixel itself
++	const float fFocusEps = 0.25 / vDofV2Params.x;
++
++	//////////////////////////////////////////////////////////////////////////
++	// Near layer
++
++	float4 cAccNear = 0;
++	float4 caccNear = 0;
++	float fNearAlphaNum = 0;
++	float fNearAlphaDen = 0;
++	float4 cFill = 0;
++
++	[branch] if (tile.r > 0.0)
++	{
++		const int nLevel = bMips ? DofV2Level(fNearReach, 5.5, fIGNFixed.x) : 0;
++		const float fSoft = 0.25 * (float)(1 << nLevel);
++
++		[loop] for (int t = 0; t < nNumTaps; t++)
++		{
++			const float2 offset = g_Taps[t].xy;
++			const float2 x = float2(offset.x * fSqueezeS, offset.y);
++			const float2 xj = LensTapJitter(x, g_Taps[t].z, fIGN, (float)t, fJitAmp);
++
++			// In front of focus the astigmatic ellipse is the far one turned by 90 degrees
++			const float aNear = -fAstigA;
++			float2 xn = vFieldU * dot(xj, vFieldU) * (1 + aNear) + vFieldT * dot(xj, vFieldT) * (1 - aNear);
++			xn += vFieldU * (fComaK * dot(xj, xj));
++
++			const float2 vLanded = float2(xn.x / fSqueezeS, xn.y);
++			const float4 cn = DofV2FetchNear(nLevel, IN.baseTC.xy + fNearReach * fCocScale * vLanded);
++
++			const float fTapR = fNearReach * length(vLanded);
++			const float fTapCoC = min(cn.w, fGatherCap);
++			const float fCov = saturate((fTapCoC - fTapR) / fSoft + 0.5);
++			const float fCocD = max(fTapCoC, 0.125);
++			const float fDens = 1.0 / (fCocD * fCocD);
++			const float fIsNear = (fTapCoC > 0.01) ? 1.0 : 0.0;
++			const float4 vPupil = LensPupil(xj, vBarrelC, -1.0, fAxialS);
++			const float4 wLens = (fCov * fIsNear * fDens) * vPupil;
++
++			cAccNear += float4(cn.rgb * wLens.rgb, cn.w * wLens.a);
++			caccNear += wLens;
++
++			const float fNearDensity = (fNearReach * fNearReach) / (fCocD * fCocD);
++			fNearAlphaNum += fCov * fIsNear * vPupil.a * fNearDensity;
++			fNearAlphaDen += vPupil.a;
++
++			// What the pupil sees past the foreground
++			cFill += float4(cn.rgb, 1.0) * ((1.0 - fIsNear) * vPupil.a);
++		}
++	}
++
++	//////////////////////////////////////////////////////////////////////////
++	// Far layer
++
++	float4 cAccFar = 0;
++	float4 caccFar = 0;
++	// How much of the pixel's own disc is covered by surfaces that are not behind it
++	float fOwnCoverNum = 0;
++	float fOwnCoverDen = 0;
++
++	const bool bFarInFocus = bClassify && (tile.g < fFocusEps);
++
++	[branch] if (!bFarInFocus)
++	{
++		const int nLevel = bMips ? DofV2Level(fFarReach, 5.5, fIGNFixed.y) : 0;
++		const float fSoft = 0.25 * (float)(1 << nLevel);
++
++		[loop] for (int t = 0; t < nNumTaps; t++)
++		{
++			const float2 offset = g_Taps[t].xy;
++			const float2 x = float2(offset.x * fSqueezeS, offset.y);
++			const float2 xj = LensTapJitter(x, g_Taps[t].z, fIGN, (float)t, fJitAmp);
++
++			const float aFar = fAstigA;
++			float2 xf = vFieldU * dot(xj, vFieldU) * (1 + aFar) + vFieldT * dot(xj, vFieldT) * (1 - aFar);
++			xf += vFieldU * (fComaK * dot(xj, xj));
++
++			const float2 vLanded = float2(xf.x / fSqueezeS, xf.y);
++			const float4 cf = DofV2FetchFar(nLevel, IN.baseTC.xy + fFarReach * fCocScale * vLanded);
++
++			const float fTapR = fFarReach * length(vLanded);
++			const float fTapCoC = min(cf.w, fGatherCap);
++			const float fCov = saturate((fTapCoC - fTapR) / fSoft + 0.5);
++			const float fCocD = max(fTapCoC, 0.125);
++			// Relative to the disc the taps are spread over, so that the weights of this loop and
++			// of the wider one below are the same quantity
++			const float fDens = (fFarReach * fFarReach + 0.015625) / (fCocD * fCocD);
++			const float4 vPupil = LensPupil(xj, vBarrelC, 1.0, fAxialS);
++			const float4 wLens = (fCov * fDens) * vPupil;
++
++			cAccFar += float4(cf.rgb * wLens.rgb, cf.w * wLens.a);
++			caccFar += wLens;
++
++			// A tap whose circle just reaches the pixel covers it here: a surface in focus, where
++			// every tap is the pixel itself, has to come out as fully covered
++			const float fNotBehind = saturate((fFarReach * 1.25 + 0.25 - fTapCoC) * 4.0);
++			fOwnCoverNum += saturate((fTapCoC - fTapR) / fSoft + 1.0) * fNotBehind * vPupil.a;
++			fOwnCoverDen += vPupil.a;
++		}
++
++		// More blurred background around a less blurred pixel. Only the first three rings, spread
++		// over the whole of the larger disc.
++		[branch] if ((nFeatures & DOFV2_FEAT_SPILL) != 0 && fFarTileReach > fFarReach * 1.3 + 2.0 * fFocusEps)
++		{
++			const int nSpillTaps = min(nNumTaps, 49);
++			const float fSpread = 5.5 / 3.5;
++			const int nLevelS = bMips ? DofV2Level(fFarTileReach, 3.5, fIGNFixed.y) : 0;
++			const float fSoftS = 0.25 * (float)(1 << nLevelS);
++
++			float4 cAccSpill = 0;
++			float4 caccSpill = 0;
++
++			[loop] for (int s = 0; s < nSpillTaps; s++)
++			{
++				const float2 offset = g_Taps[s].xy * fSpread;
++				const float2 x = float2(offset.x * fSqueezeS, offset.y);
++				const float2 xj = LensTapJitter(x, g_Taps[s].z, fIGN, (float)s, fJitAmp * fSpread);
++
++				const float aFar = fAstigA;
++				float2 xf = vFieldU * dot(xj, vFieldU) * (1 + aFar) + vFieldT * dot(xj, vFieldT) * (1 - aFar);
++				xf += vFieldU * (fComaK * dot(xj, xj));
++
++				const float2 vLanded = float2(xf.x / fSqueezeS, xf.y);
++				const float4 cs = DofV2FetchFar(nLevelS, IN.baseTC.xy + fFarTileReach * fCocScale * vLanded);
++
++				const float fTapR = fFarTileReach * length(vLanded);
++				const float fTapCoC = min(cs.w, fGatherCap);
++				const float fCov = saturate((fTapCoC - fTapR) / fSoftS + 0.5);
++				// The pixel's own disc belongs to the loop above
++				const float fOutside = saturate((fTapR - fFarReach) / fSoftS + 0.5);
++				const float fCocD = max(fTapCoC, 0.125);
++				const float fDens = (fFarTileReach * fFarTileReach) / (fCocD * fCocD);
++				const float4 vPupil = LensPupil(xj, vBarrelC, 1.0, fAxialS);
++				const float4 wLens = (fCov * fOutside * fDens) * vPupil;
++
++				cAccSpill += float4(cs.rgb * wLens.rgb, cs.w * wLens.a);
++				caccSpill += wLens;
++			}
++
++			// Both sums as a share of the taps of their loop, then the wider one behind the cover
++			const float fOwnCover = (fOwnCoverDen > 1e-6) ? saturate(fOwnCoverNum / fOwnCoverDen) : 1.0;
++			const float fThrough = (1.0 - fOwnCover) * ((float)nNumTaps / (float)nSpillTaps);
++			cAccFar += cAccSpill * fThrough;
++			caccFar += caccSpill * fThrough;
++		}
++	}
++
++	cAccNear = (caccNear > 0) ? cAccNear / max(caccNear, 1e-6) : cCenterTapNear;
++	cAccFar = (caccFar > 0) ? cAccFar / max(caccFar, 1e-6) : cCenterTapFar;
++	cAccNear.a = (fNearAlphaDen > 1e-6) ? saturate(fNearAlphaNum / fNearAlphaDen) : 0.0;
++
++	// Under a foreground pixel the far layer has nothing of its own: the pixel's colour there
++	// is the foreground. What the near taps saw behind it takes its place.
++	if ((nFeatures & DOFV2_FEAT_FILL) != 0 && cCenterTapNear.w > 0.01 && cFill.a > 1e-4)
++		cAccFar.rgb = cFill.rgb / cFill.a;
++
++	OUT.LayerNear = cAccNear;
++	OUT.LayerFar = cAccFar;
++	OUT.CocNearFar.rg = float2(OUT.LayerNear.a, OUT.LayerFar.a);
++
++	return OUT;
++}
++
++technique DofV2
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS() PostMotionBlurVS;
++    PixelShader = DofV2PS() HDRPostProcessPS;
++    CullMode = None;
++  }
++}
++
+ //////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+ Texture2D<float4> CDOF_Depth         : register(t0);
+ Texture2D<float4> CDOF_STarg         : register(t4);
++Texture2D<float4> CDOF_V2Tile        : register(t5);  // gather v2: near max, far max, far min per tile
+ SamplerState CDOF_PCSamp             : register(s0);  //PointClamp
+ 
+ Texture2D<float4> CDOF_HDRDoF0       : register(t1);
+@@ -1979,14 +2415,55 @@ pixout CompositeDofPS(vtxOut IN)
+ 	// starts eating the picture the moment the circle of confusion leaves zero, which is why
+ 	// the focus zone never read sharp. Hold the frame until the disc is bigger than the pixel
+ 	// it is supposed to be blurring, then hand over within another pixel and a half.
+-	const half fFarBlend = (half)LensFarBlend(farCoC.x, PS_ScreenSize.xy);
++	half fFarBlend = (half)LensFarBlend(farCoC.x, PS_ScreenSize.xy);
+ 	// Straight colour on both layers: the downscale did not premultiply and the gather divided
+ 	// by its own weight, so there is nothing to undo here.
+ 	const half fNearBlend = saturate(cLayerNear.a);
+ 
++	// Gather v2. vDofV2Params.z is 0 without it, and neither block runs.
++	const int nV2Features = (int)vDofV2Params.z;
++	[branch] if ((nV2Features & DOFV2_FEAT_SMALL) != 0)
++	{
++		// A disc of up to a pixel and a half is drawn at full resolution, from the frame itself;
++		// the half resolution layer takes over from there, where it has lost nothing yet.
++		const float fPx = farCoC.x * LensCoCUnitPixels(PS_ScreenSize.xy);
++		[branch] if (fPx > 0.05 && fPx < 3.0)
++		{
++			const float2 d = PS_ScreenSize.zw * 2.0 * (0.6 * min(fPx, 1.5));
++			half4 cSmall = cScene;
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1, -1));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 0, -1));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1, -1));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1,  0));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1,  0));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1,  1));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 0,  1));
++			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1,  1));
++			cScene = lerp(cScene, cSmall * (1.0 / 9.0), saturate(fPx / 0.75));
++		}
++		fFarBlend = saturate((fPx - 1.5) / 1.5);
++	}
++	// Under a foreground pixel the far layer holds what lies behind the foreground
++	if ((nV2Features & DOFV2_FEAT_FILL) != 0)
++		fFarBlend = max(fFarBlend, (half)LensFarBlend(nearCoC.x, PS_ScreenSize.xy));
++
+ 	OUT.Color = lerp(cScene, cLayerFar, fFarBlend);
+ 	OUT.Color = lerp(OUT.Color, cLayerNear, fNearBlend);
+ 
++	// r_DepthOfFieldGatherDebug 1: the class of the tile
++	if (vDofV2Params.w > 0.5)
++	{
++		const float4 tile = CDOF_V2Tile.Load(int3(min(int2(IN.WPos.xy) / (2 * DOFV2_TILE), int2(vDofV2Tile.xy)), 0));
++		const bool bNear = tile.r > 0.0;
++		const bool bFar = tile.g >= 0.25 / vDofV2Params.x;
++		const bool bMixed = bFar && (tile.b < tile.g * 0.75);
++		const float3 cClass = (!bNear && !bFar) ? float3(0.3, 0.3, 0.3) : float3(bMixed ? 1.0 : 0.0, bFar ? 1.0 : 0.0, bNear ? 1.0 : 0.0);
++		OUT.Color.rgb = lerp(OUT.Color.rgb, cClass * dot(OUT.Color.rgb, 2.0 / 3.0), 0.5);
++		// 2: the three values of the tile, as a share of the reach cap
++		if (vDofV2Params.w > 1.5)
++			OUT.Color.rgb = tile.rgb / vDofV2Params.y;
++	}
++
+ 	// DIAGNOSTIC (r_DepthOfFieldLensModelDebug, flagged by a negative cap): green = the frame
+ 	// the lens says is sharp, red = how much of the far layer replaced it, blue = the near
+ 	// layer's pupil opacity. If focus, the far ramp and the occlusion disagree, this shows it.
+diff --git a/Engine/Shaders/HWScripts/CryFX/HDRPostProcess.cfx b/Engine/Shaders/HWScripts/CryFX/HDRPostProcess.cfx
+index 1255b1e2..55521703 100644
+--- a/Engine/Shaders/HWScripts/CryFX/HDRPostProcess.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/HDRPostProcess.cfx
+@@ -2586,6 +2586,78 @@ technique SceneReferredMeterHistogram
+   }
+ }
+ 
++////////////////////////////////////////////////////////////////////////////////////////////////////
++// The EXR capture's sub-frame sum (MotionBlurDofSpec.md P4). One render of an output frame, scaled
++// by its share of the shutter, into the fp32 accumulation target: written opaque for the first
++// render and blended ONE + ONE for the rest. The same pass copies the finished sum back into
++// $HDRTarget, scaled by one over the shares it holds.
++
++Texture2D<float4> SubFrame_Src : register(t0);  // $HDRTarget after motion blur, or the sum
++float4 SubFrameParams;                          // x = scale
++
++float4 SceneReferredSubFramePS(vtxOut IN) : SV_Target
++{
++	return SubFrame_Src.Load(int3(IN.WPos.xy, 0)) * SubFrameParams.x;
++}
++
++technique SceneReferredSubFrame
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS() HDRPostProcessVS;
++    PixelShader = SceneReferredSubFramePS() HDRPostProcessPS;
++  }
++}
++
++// The same sum for a capture that samples the pupil (r_SceneReferredExportPupil): every render
++// was taken through one point of the aperture. Away from the frame centre the lens barrel hides
++// part of the aperture - the cat-eye - so a render only counts at a pixel as far as its point
++// clears the barrel there. Same field vector, barrel centre and soft edge as the gather's own
++// clip in DepthOfField.cfx. The weight is summed in alpha and divided out again by the copy
++// back, which keeps the brightness: the light the barrel eats is the tone map vignette's job.
++// SubFrameParams.zw = 1 / picture size.
++float4 SubFramePupil;  // xy = the render's point of the pupil, z = cat-eye offset at the corner, w = barrel radius
++
++float4 SceneReferredSubFramePupilPS(vtxOut IN) : SV_Target
++{
++	const float3 cScene = SubFrame_Src.Load(int3(IN.WPos.xy, 0)).rgb;
++
++	const float2 tc = IN.WPos.xy * SubFrameParams.zw;
++	const float fAspect = SubFrameParams.w / SubFrameParams.z;
++	const float2 vField = (tc * 2 - 1) * float2(fAspect, 1.0) * rsqrt(fAspect * fAspect + 1.0);
++	const float2 vBarrelC = -vField * SubFramePupil.z;
++	const float fClip = saturate((SubFramePupil.w - length(SubFramePupil.xy - vBarrelC)) / 0.08 + 0.5);
++
++	// Never nothing: where the barrel hides every point of a small set the pixel still gets the
++	// plain average instead of a division by zero.
++	const float fWeight = max(fClip, 0.001) * SubFrameParams.x;
++	return float4(cScene * fWeight, fWeight);
++}
++
++float4 SceneReferredSubFramePupilResolvePS(vtxOut IN) : SV_Target
++{
++	const float4 cSum = SubFrame_Src.Load(int3(IN.WPos.xy, 0));
++	return float4(cSum.rgb / max(cSum.a, 1e-8), 1.0);
++}
++
++technique SceneReferredSubFramePupil
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS() HDRPostProcessVS;
++    PixelShader = SceneReferredSubFramePupilPS() HDRPostProcessPS;
++  }
++}
++
++technique SceneReferredSubFramePupilResolve
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS() HDRPostProcessVS;
++    PixelShader = SceneReferredSubFramePupilResolvePS() HDRPostProcessPS;
++  }
++}
++
+ //=======================================================
+ // HDR post-processing techniques
+ 
+diff --git a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+index a4401e36..9a8e0782 100644
+--- a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+@@ -249,4 +249,577 @@ technique VelocityTileNeighborhood
+     PixelShader = VelocityTileNeighborhoodPS();
+     CullMode = None;        
+   }
+-}
+\ No newline at end of file
++}
++
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Motion blur v2 (r_MotionBlurMethod 1)
++//
++// Every length is in pixels of the render target, never in UV, so both axes agree. A velocity
++// is stored as the HALF extent of the smear: during the exposure a pixel at p covers
++// p - h .. p + h. All sampling patterns are fixed in time: an animated pattern is noise that
++// the engine's temporal AA modes do not average away when the camera rests (see the note in
++// ScreenSpaceObscurance.cpp).
++/////////////////////////////////////////////////////////////////////////////////////////////////
++
++#define MBV2_TILE_SIZE    32.0
++#define MBV2_TILE_JITTER  16.0
++
++float4 vMBv2Params;  // x: motion scale, y: longest half extent (px), z: debug view, w: sample pairs per direction
++float4 vMBv2Screen;  // xy: size of the full resolution target (px), zw: 1 / size
++float4 vMBv2Tile;    // xy: last valid texel of the tile input of the pass, z: dilate radius (tiles);
++                     // in the filter z: 1 = a post filter follows, alpha carries the blur amount
++float4 vMBv2Test;    // synthetic velocities, w: 0 off, 1 pan xy + roll z (px per px from the centre),
++                     // 2 pan xy nearer than z metres only, 3 pan xy farther than z metres only
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Pack: xy = half extent (px), z = linear depth (m), w = length of xy
++
++Texture2D<float4> MBv2Pk_LinDepth          : register(t0);
++Texture2D<float4> MBv2Pk_VelObj            : register(t1);
++SamplerState MBv2Pk_Sampler                : register(s0); //pointClamp
++
++float4 MBv2PackPS(vtxOutWPOS IN) : SV_Target0
++{
++	const float fDepth = GetLinearDepth(MBv2Pk_LinDepth, IN.baseTC.xy);
++	const float3 vPosWS = WorldViewPos.xyz + IN.CamVec.xyz * fDepth;
++
++	float3 vPrevPos = mViewProjPrev[0].xyw * vPosWS.x + (mViewProjPrev[1].xyw * vPosWS.y + (mViewProjPrev[2].xyw * vPosWS.z + mViewProjPrev[3].xyw));
++	vPrevPos.xy /= vPrevPos.z;
++
++	float2 vCurrPos = IN.baseTC.xy;
++
++	const float4 vVelocityObjs = GetTexture2D(MBv2Pk_VelObj, MBv2Pk_Sampler, IN.baseTC.xy);
++	vCurrPos.xy = (vVelocityObjs.x == 0) ? vCurrPos.xy : 0;
++	vPrevPos.xy = (vVelocityObjs.x == 0) ? vPrevPos.xy : DecodeMotionVector(vVelocityObjs.xy);
++
++	// UV travelled while the shutter is open
++	float2 vVelocity = (vPrevPos.xy - vCurrPos.xy) * vMBv2Params.x;
++
++	// Radial and directional blur of the post effect; both parameters are zero when it is unused.
++	float2 vBlur = vRadBlurParam.xy - IN.baseTC.xy * vDirectionalBlur.zw;
++	vBlur = vBlur * saturate(vRadBlurParam.w - length(vBlur) * vRadBlurParam.z) + vDirectionalBlur.xy;
++	vVelocity += vBlur;
++
++	float2 h = vVelocity * vMBv2Screen.xy * 0.5;
++
++	if (vMBv2Test.w > 0.5)
++	{
++		if (vMBv2Test.w < 1.5)
++		{
++			const float2 d = IN.WPos.xy - vMBv2Screen.xy * 0.5;
++			h = vMBv2Test.xy + float2(-d.y, d.x) * vMBv2Test.z;
++		}
++		else
++		{
++			const bool bNear = fDepth * PS_NearFarClipDist.y < vMBv2Test.z;
++			h = ((vMBv2Test.w < 2.5) == bNear) ? vMBv2Test.xy : 0;
++		}
++	}
++
++	const float len = length(h);
++	h *= min(1.0, vMBv2Params.y / max(len, 1e-4));
++
++	return float4(h, fDepth * PS_NearFarClipDist.y, min(len, vMBv2Params.y));
++}
++
++technique MotionBlurV2Pack
++{
++  pass p0
++  {
++    VertexShader = BaseWPOSVS() HDRPostProcessVS;
++    PixelShader = MBv2PackPS() HDRPostProcessPS;
++    CullMode = None;
++  }
++}
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Tiles
++
++Texture2D<float4> MBv2_Tex0 : register(t0);
++Texture2D<float4> MBv2_Tex1 : register(t1);
++
++struct MBv2TileOut
++{
++	float4 Tile : SV_Target0;  // xy: primary velocity, zw: secondary velocity (0 = none)
++	float4 Info : SV_Target1;  // before the dilation xy: mean velocity; after it x: class, y: primary length
++};
++
++// 8x8 pixels to one texel. xy: longest velocity, zw: mean velocity.
++float4 MBv2Tile8PS(vtxOut IN) : SV_Target0
++{
++	const int2 base = int2(IN.WPos.xy) * 8;
++	const int2 last = int2(vMBv2Tile.xy);
++
++	float2 maxVel = 0;
++	float maxLen = -1;
++	float2 sum = 0;
++
++	[loop]
++	for (int y = 0; y < 8; ++y)
++	{
++		[loop]
++		for (int x = 0; x < 8; ++x)
++		{
++			const float4 v = MBv2_Tex0.Load(int3(min(base + int2(x, y), last), 0));
++			sum += v.xy;
++			if (v.w > maxLen)
++			{
++				maxLen = v.w;
++				maxVel = v.xy;
++			}
++		}
++	}
++
++	return float4(maxVel, sum / 64.0);
++}
++
++technique MotionBlurV2Tile8
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2Tile8PS();
++    CullMode = None;
++  }
++}
++
++// How much a velocity qualifies as the second direction of a tile: its length, scaled down
++// the closer it runs to the primary direction. Within 5 degrees there is no second direction.
++float MBv2SecondaryWeight(float2 v, float2 primaryDir)
++{
++	const float len = length(v);
++	const float c = abs(dot(v, primaryDir)) / max(len, 1e-4);
++	const float s = 1.0 - c;
++	return (c > 0.9962) ? 0.0 : len * s * s;
++}
++
++// 4x4 texels of the 8 pixel level to one 32 pixel tile.
++MBv2TileOut MBv2Tile32PS(vtxOut IN)
++{
++	const int2 base = int2(IN.WPos.xy) * 4;
++	const int2 last = int2(vMBv2Tile.xy);
++
++	float2 cand[16];
++	float2 primary = 0;
++	float primaryLen2 = -1;
++	float2 mean = 0;
++
++	[loop]
++	for (int i = 0; i < 16; ++i)
++	{
++		const float4 t = MBv2_Tex0.Load(int3(min(base + int2(i & 3, i >> 2), last), 0));
++		cand[i] = t.xy;
++		mean += t.zw;
++
++		const float len2 = dot(t.xy, t.xy);
++		if (len2 > primaryLen2)
++		{
++			primaryLen2 = len2;
++			primary = t.xy;
++		}
++	}
++
++	const float2 primaryDir = primary / max(sqrt(max(primaryLen2, 0.0)), 1e-4);
++
++	float2 secondary = 0;
++	float bestWeight = 0.5;
++
++	[loop]
++	for (int j = 0; j < 16; ++j)
++	{
++		const float w = MBv2SecondaryWeight(cand[j], primaryDir);
++		if (w > bestWeight)
++		{
++			bestWeight = w;
++			secondary = cand[j];
++		}
++	}
++
++	MBv2TileOut OUT;
++	OUT.Tile = float4(primary, secondary);
++	OUT.Info = float4(mean / 16.0, 0, 0);
++	return OUT;
++}
++
++technique MotionBlurV2Tile32
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2Tile32PS();
++    CullMode = None;
++  }
++}
++
++float MBv2BoxDist(float2 p, float2 h, float t)
++{
++	const float2 q = abs(p + h * clamp(t, -1.0, 1.0));
++	return max(q.x, q.y);
++}
++
++// Does a smear of half extent h, starting anywhere in the tile centred at p, touch the tile
++// centred at the origin? Both tiles are squares, so this is the segment p - h .. p + h against
++// a square of twice the size: the minimum of a convex piecewise linear function, taken at its
++// break points. A tile that does not move, or moves along the shared border, does not reach.
++bool MBv2Reaches(float2 p, float2 h)
++{
++	const float2 hs = float2(abs(h.x) > 1e-4 ? h.x : 1e-4, abs(h.y) > 1e-4 ? h.y : 1e-4);
++	const float a = hs.x - hs.y;
++	const float b = hs.x + hs.y;
++
++	float d = min(MBv2BoxDist(p, h, -1.0), MBv2BoxDist(p, h, 1.0));
++	d = min(d, MBv2BoxDist(p, h, -p.x / hs.x));
++	d = min(d, MBv2BoxDist(p, h, -p.y / hs.y));
++	d = min(d, MBv2BoxDist(p, h, (p.y - p.x) / (abs(a) > 1e-4 ? a : 1e-4)));
++	d = min(d, MBv2BoxDist(p, h, -(p.x + p.y) / (abs(b) > 1e-4 ? b : 1e-4)));
++
++	return d < MBV2_TILE_SIZE - 0.5;
++}
++
++// Dilation and classification. A neighbour's velocity is taken over only when its smear can
++// actually sweep this tile, not unconditionally.
++//   0 still     - the filter leaves the pixel alone
++//   1 uniform   - every tile the samples touch moves alike: plain average, no depth
++//   2 single    - one direction, full filter
++//   3 dual      - two directions, full filter twice
++MBv2TileOut MBv2DilatePS(vtxOut IN)
++{
++	const int2 c = int2(IN.WPos.xy);
++	const int2 last = int2(vMBv2Tile.xy);
++	const int R = (int)vMBv2Tile.z;
++
++	float2 primary = 0;
++	float primaryLen2 = 0;
++
++	[loop]
++	for (int y = -R; y <= R; ++y)
++	{
++		[loop]
++		for (int x = -R; x <= R; ++x)
++		{
++			const int2 tc = c + int2(x, y);
++			if (any(tc < 0) || any(tc > last))
++				continue;
++
++			const float4 t = MBv2_Tex0.Load(int3(tc, 0));
++			const float2 p = float2(x, y) * MBV2_TILE_SIZE;
++
++			const float len2a = dot(t.xy, t.xy);
++			if (len2a > primaryLen2 && MBv2Reaches(p, t.xy))
++			{
++				primaryLen2 = len2a;
++				primary = t.xy;
++			}
++
++			const float len2b = dot(t.zw, t.zw);
++			if (len2b > primaryLen2 && MBv2Reaches(p, t.zw))
++			{
++				primaryLen2 = len2b;
++				primary = t.zw;
++			}
++		}
++	}
++
++	const float primaryLen = sqrt(primaryLen2);
++	const float2 primaryDir = primary / max(primaryLen, 1e-4);
++	const float tol = 0.05 * primaryLen + 0.25;
++
++	float2 secondary = 0;
++	float bestWeight = 0.5;
++	bool bUniform = true;
++
++	[loop]
++	for (int v = -R; v <= R; ++v)
++	{
++		[loop]
++		for (int u = -R; u <= R; ++u)
++		{
++			const int2 tc = c + int2(u, v);
++			if (any(tc < 0) || any(tc > last))
++				continue;
++
++			const float4 t = MBv2_Tex0.Load(int3(tc, 0));
++			const float2 p = float2(u, v) * MBV2_TILE_SIZE;
++
++			const float wa = MBv2SecondaryWeight(t.xy, primaryDir);
++			if (wa > bestWeight && MBv2Reaches(p, t.xy))
++			{
++				bestWeight = wa;
++				secondary = t.xy;
++			}
++
++			const float wb = MBv2SecondaryWeight(t.zw, primaryDir);
++			if (wb > bestWeight && MBv2Reaches(p, t.zw))
++			{
++				bestWeight = wb;
++				secondary = t.zw;
++			}
++
++			// The samples of this tile land in every tile its own smear reaches. All of those
++			// have to move as one for the depth-free average to be right.
++			if (MBv2Reaches(p, primary))
++			{
++				const float2 mean = MBv2_Tex1.Load(int3(tc, 0)).xy;
++				const float2 dm = mean - t.xy;
++				const float2 dp = t.xy - primary;
++				if (dot(dm, dm) > tol * tol || dot(dp, dp) > 4.0 * tol * tol)
++					bUniform = false;
++			}
++		}
++	}
++
++	float cls = 2.0;
++	if (primaryLen < 0.5)
++		cls = 0.0;
++	else if (dot(secondary, secondary) > 0.0)
++		cls = 3.0;
++	else if (bUniform)
++		cls = 1.0;
++
++	MBv2TileOut OUT;
++	OUT.Tile = float4(primary, secondary);
++	OUT.Info = float4(cls, primaryLen, 0, 0);
++	return OUT;
++}
++
++technique MotionBlurV2Dilate
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2DilatePS();
++    CullMode = None;
++  }
++}
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Filter
++
++Texture2D<float4> MBv2F_Color              : register(t0);
++Texture2D<float4> MBv2F_VelDepth           : register(t1);
++Texture2D<float4> MBv2F_Tile               : register(t2);
++Texture2D<float4> MBv2F_Info               : register(t3);
++SamplerState MBv2F_LinearSampler           : register(s0); //linearClamp
++
++// Interleaved gradient noise: a function of the pixel alone, the same every frame.
++float MBv2Noise(float2 pix)
++{
++	return frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));
++}
++
++// pix is a pixel centre (SV_Position)
++float4 MBv2LoadVelDepth(float2 pix)
++{
++	return MBv2F_VelDepth.Load(int3(clamp(pix, 0.0, vMBv2Screen.xy - 1.0), 0));
++}
++
++float3 MBv2SampleColor(float2 pix)
++{
++	return MBv2F_Color.SampleLevel(MBv2F_LinearSampler, pix * vMBv2Screen.zw, 0).rgb;
++}
++
++// x: weight of a sample that smears over this pixel from in front of it
++// y: weight of a sample this pixel's own smear reaches, at the same depth or behind
++//
++// The depth tolerance is a share of the depth, not a fixed half metre, and equal depth counts
++// as background. A foreground sample carries the opacity of its own smear, 1 / its length, so
++// a fast and a slow object next to each other each deposit the right amount.
++float2 MBv2SampleWeights(float4 center, float lenC, float4 s, float2 dir, float r)
++{
++	const float lenS = abs(dot(s.xy, dir));
++	const float fg = saturate((center.z - s.z) / (0.05 * center.z + 0.01));
++	const float cover = saturate(lenS - r + 1.0);
++	const float spread = saturate(lenC - r + 1.0);
++	return float2(fg * cover / (1.0 + 2.0 * lenS), (1.0 - fg) * spread);
++}
++
++// A tile has one velocity for 32x32 pixels, the longest one near it. Sampling every pixel along
++// that would show the tiles wherever the motion turns (a roll, a wheel): each tile blurs along
++// its own chord. So a pixel that moves, and moves roughly along the tile direction, samples
++// along its own velocity instead; the tile still decides how far.
++float2 MBv2SampleDir(float2 tileVel, float2 centerVel)
++{
++	const float2 tileDir = tileVel / max(length(tileVel), 1e-4);
++	const float lenOwn = length(centerVel);
++	float2 ownDir = centerVel / max(lenOwn, 1e-4);
++	const float c = dot(ownDir, tileDir);
++	ownDir = (c < 0.0) ? -ownDir : ownDir;
++
++	const float w = saturate((lenOwn - 0.5) / 1.5) * saturate((abs(c) - 0.7) / 0.2);
++	return normalize(lerp(tileDir, ownDir, w));
++}
++
++// One direction. Foreground and background are accumulated apart and composited at the end.
++void MBv2Gather(float2 pix, float2 h, float dither, float4 center, float3 centerColor,
++                out float3 result, out float amount, out float fgAlpha)
++{
++	const float len = length(h);
++	const float2 dir = MBv2SampleDir(h, center.xy);
++	const float lenC = abs(dot(center.xy, dir));
++	const int pairs = (int)vMBv2Params.w;
++	const float stepPx = len / (float)pairs;
++
++	float4 fg = 0;
++	float4 bg = float4(centerColor, 1.0);
++
++	[loop]
++	for (int i = 0; i < pairs; ++i)
++	{
++		const float r = ((float)i + 0.5 + dither) * stepPx;
++		const float2 o = dir * r;
++
++		const float4 s0 = MBv2LoadVelDepth(pix + o);
++		const float4 s1 = MBv2LoadVelDepth(pix - o);
++		const float3 c0 = MBv2SampleColor(pix + o);
++		const float3 c1 = MBv2SampleColor(pix - o);
++
++		const float2 w0 = MBv2SampleWeights(center, lenC, s0, dir, r);
++		const float2 w1 = MBv2SampleWeights(center, lenC, s1, dir, r);
++
++		// Each sample stands for stepPx pixels of the line
++		fg += float4(c0, 1.0) * (w0.x * stepPx) + float4(c1, 1.0) * (w1.x * stepPx);
++		bg += float4(c0, 1.0) * w0.y + float4(c1, 1.0) * w1.y;
++	}
++
++	fgAlpha = saturate(fg.a);
++	result = lerp(bg.rgb / bg.a, fg.rgb / max(fg.a, 1e-5), fgAlpha);
++	amount = max(fgAlpha, saturate(lenC));
++}
++
++float4 MBv2FilterPS(vtxOut IN) : SV_Target0
++{
++	const float2 pix = IN.WPos.xy;
++
++	// The tile is looked up a little off the pixel so that tile borders dissolve instead of
++	// showing as lines. Fixed noise, the same every frame.
++	const float2 noise = float2(MBv2Noise(pix), MBv2Noise(pix + float2(47.0, 17.0))) - 0.5;
++	const int2 tileCoord = int2(clamp((pix + noise * MBV2_TILE_JITTER) / MBV2_TILE_SIZE, 0.0, vMBv2Tile.xy));
++
++	const float4 info = MBv2F_Info.Load(int3(tileCoord, 0));
++	const int cls = (int)(info.x + 0.5);
++
++	// Still tile: the target already holds the source image
++	if (cls == 0)
++		discard;
++
++	const float4 tile = MBv2F_Tile.Load(int3(tileCoord, 0));
++	const float3 centerColor = MBv2F_Color.Load(int3(pix, 0)).rgb;
++
++	// Checkerboard of two sample phases
++	const int2 q = int2(pix) & 1;
++	const float dither = (q.x == q.y) ? -0.25 : 0.25;
++
++	float3 result = centerColor;
++	float fgAlpha = 0;
++	float amount = 0;
++
++	const float4 center = MBv2LoadVelDepth(pix);
++
++	[branch]
++	if (cls == 1)
++	{
++		// Everything the samples touch moves like this pixel: its own velocity is the exact one
++		const int pairs = (int)vMBv2Params.w;
++		const float2 stepVec = center.xy / (float)pairs;
++
++		float3 acc = centerColor;
++		[loop]
++		for (int i = 0; i < pairs; ++i)
++		{
++			const float2 o = stepVec * ((float)i + 0.5 + dither);
++			acc += MBv2SampleColor(pix + o) + MBv2SampleColor(pix - o);
++		}
++		result = acc / (float)(2 * pairs + 1);
++		amount = saturate(center.w);
++	}
++	else
++	{
++		MBv2Gather(pix, tile.xy, dither, center, centerColor, result, amount, fgAlpha);
++
++		[branch]
++		if (cls == 3)
++		{
++			float3 result2 = centerColor;
++			float amount2 = 0;
++			float fgAlpha2 = 0;
++			MBv2Gather(pix, tile.zw, dither, center, centerColor, result2, amount2, fgAlpha2);
++
++			const float w1 = amount + 1e-3;
++			const float w2 = amount2 + 1e-3;
++			result = (result * w1 + result2 * w2) / (w1 + w2);
++			fgAlpha = max(fgAlpha, fgAlpha2);
++			amount = max(amount, amount2);
++		}
++	}
++
++	// Debug views, modulated by the local brightness because exposure is still to come.
++	const int debugView = (int)vMBv2Params.z;
++	if (debugView > 0)
++	{
++		const float lum = max(dot(result, 1.0 / 3.0), 1e-4) * 3.0;
++		float3 dbg = 0;
++		if (debugView == 1)
++			dbg = (cls == 1) ? float3(0, 1, 0) : ((cls == 2) ? float3(1, 1, 0) : float3(1, 0, 0));
++		else if (debugView == 2)
++			dbg = float3(length(tile.xy), length(tile.zw), 0) / max(vMBv2Params.y, 1.0);
++		else
++			dbg = fgAlpha;
++		result = lerp(result, dbg * lum, 0.6);
++	}
++
++	// For the post filter alpha is how much this pixel was blurred, never 0: 0 is the cleared
++	// target, a pixel the filter did not write. A still pixel under the faint end of a smear
++	// counts in full: that is where the two sample phases differ by a whole sample.
++	const float filterAmount = max(amount, saturate(fgAlpha * 8.0));
++	return float4(result, (vMBv2Tile.z > 0.5) ? max(filterAmount, 1.0 / 64.0) : 1.0);
++}
++
++technique MotionBlurV2Filter
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2FilterPS();
++    CullMode = None;
++  }
++}
++
++/////////////////////////////////////////////////////////////////////////////////////////////////
++// Post filter (r_MotionBlurPostFilter)
++//
++// The filter takes its samples in two interleaved phases. A pixel's four neighbours are all of
++// the other phase, so averaging with them removes the checkerboard this leaves - but only
++// between pixels that are blurred: the weight is the smaller of the two blur amounts, and a
++// sharp pixel next to a smear stays exactly what it was.
++
++Texture2D<float4> MBv2P_Filtered           : register(t0);
++
++float4 MBv2PostFilterPS(vtxOut IN) : SV_Target0
++{
++	const int3 p = int3(IN.WPos.xy, 0);
++	const float4 c = MBv2P_Filtered.Load(p);
++
++	if (c.a == 0.0)
++		discard;
++
++	const float4 n0 = MBv2P_Filtered.Load(p, int2(-1,  0));
++	const float4 n1 = MBv2P_Filtered.Load(p, int2( 1,  0));
++	const float4 n2 = MBv2P_Filtered.Load(p, int2( 0, -1));
++	const float4 n3 = MBv2P_Filtered.Load(p, int2( 0,  1));
++
++	const float4 w = 0.5 * min(c.a, float4(n0.a, n1.a, n2.a, n3.a));
++	const float3 acc = c.rgb + n0.rgb * w.x + n1.rgb * w.y + n2.rgb * w.z + n3.rgb * w.w;
++
++	return float4(acc / (1.0 + dot(w, 1.0)), 1.0);
++}
++
++technique MotionBlurV2PostFilter
++{
++  pass p0
++  {
++    VertexShader = FullscreenTriVS();
++    PixelShader = MBv2PostFilterPS();
++    CullMode = None;
++  }
++}
+-- 
+2.47.1.windows.1
+

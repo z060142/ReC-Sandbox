@@ -37,7 +37,8 @@ Both sides must match in everything that is not the thing under test: same machi
 driver, same level and level revision, same window resolution, same `sys_spec`, same
 `r_AntialiasingMode`, and the same shader cache state (rebuild or clear both).
 
-Run in the **launcher**, not the editor. The editor forces `eAT_SMAA_1X` and skips the
+Run in the **launcher**, not the editor. The editor takes its AA mode from
+`r_AntialiasingModeEditor` instead of `r_AntialiasingMode` (SMAA 1X at its default) and skips the
 game-mode passes, so an editor comparison does not exercise what a player sees.
 
 1. Deploy the **stock** `CryRenderD3D11.dll` (or launch a build made from `dev`), start the

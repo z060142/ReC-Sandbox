@@ -1,0 +1,242 @@
+From 1bbe206aec6bea9085d65ec951a98159f0f5ec8b Mon Sep 17 00:00:00 2001
+From: z060142 <z060142@yahoo.com.tw>
+Date: Wed, 30 Dec 2026 23:49:03 +0800
+Subject: [PATCH 322/329] refactor: motion blur v2 keeps its frame history in a
+ small format
+
+The eight slots are R11G11B10F, a quarter of the memory. The resolve adds
+(average of the slots - this frame as the slots hold it) to the HDR target
+instead of writing the average, so a pixel that did not change keeps its
+exact value, and slots without a weight are not read.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KzCuZE555bChKWh8n4YHoi
+---
+ .../GraphicsPipeline/MotionBlur.cpp           | 68 +++++++++++++++----
+ .../XRenderD3D9/GraphicsPipeline/MotionBlur.h |  3 +
+ Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx | 31 ++++++---
+ 3 files changed, 77 insertions(+), 25 deletions(-)
+
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+index 9e565daa..5c6634b4 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+@@ -345,16 +345,18 @@ bool CMotionBlurStage::PrepareV2AccumResources(int width, int height)
+ {
+ 	const std::string& id = m_graphicsPipeline.GetUniqueIdentifierName();
+ 
++	// The format the stage's own source copy has. What it cannot hold never reaches the
++	// picture: the resolve only adds the difference between the frames.
+ 	const int generation = m_v2AccumGeneration;
+ 	bool bOk = true;
+ 	for (int i = 0; i < eV2AccumSlots; ++i)
+ 	{
+ 		char name[32];
+ 		cry_sprintf(name, "$MBAccum%d", i);
+-		bOk &= PrepareMBv2Target(m_pTexV2Accum[i], name + id, width, height, eTF_R16G16B16A16F, m_v2AccumGeneration);
++		bOk &= PrepareMBv2Target(m_pTexV2Accum[i], name + id, width, height, eTF_R11G11B10F, m_v2AccumGeneration);
+ 	}
++	bOk &= PrepareMBv2Target(m_pTexV2AccumFrame, "$MBAccumFrame" + id, width, height, eTF_R11G11B10F, m_v2AccumGeneration);
+ 
+-	// The resolve reads every slot, also those with no weight
+ 	if (bOk && generation != m_v2AccumGeneration)
+ 	{
+ 		for (int i = 0; i < eV2AccumSlots; ++i)
+@@ -362,6 +364,7 @@ bool CMotionBlurStage::PrepareV2AccumResources(int width, int height)
+ 			CClearSurfacePass::Execute(m_pTexV2Accum[i], Clr_Transparent);
+ 			m_v2AccumCount[i] = 0.0f;
+ 		}
++		CClearSurfacePass::Execute(m_pTexV2AccumFrame, Clr_Transparent);
+ 		m_v2AccumFrame = -1;
+ 	}
+ 
+@@ -370,6 +373,10 @@ bool CMotionBlurStage::PrepareV2AccumResources(int width, int height)
+ 
+ // The HDR target holds this frame, blurred over its own time step. It joins the slot that is
+ // being filled, and the target becomes the average of the last `frames` frames.
++//
++// The slots are kept in a small format. The resolve does not write the average: it adds
++// (average of the slots - this frame as the slots hold it) to the target. Where nothing
++// changed over the shutter time that is zero, and the pixel keeps its exact value.
+ void CMotionBlurStage::ExecuteV2Accumulate(float frames, bool bCut)
+ {
+ 	PROFILE_LABEL_SCOPE("MB2 ACCUMULATE");
+@@ -395,25 +402,46 @@ void CMotionBlurStage::ExecuteV2Accumulate(float frames, bool bCut)
+ 	m_v2AccumCount[m_v2AccumSlot] += 1.0f;
+ 
+ 	static CCryNameR accumName("vMBv2Accum");
++	static CCryNameTSCRC techAdd("MotionBlurV2AccumAdd");
+ 
++	// The first frame of a slot is copied into it. A later one goes to a texture of its own
++	// first, because the resolve needs this frame alone, and is blended into the slot from there.
++	const bool bAlone = m_v2AccumCount[m_v2AccumSlot] == 1.0f;
++	CTexture* pFrame = bAlone ? m_pTexV2Accum[m_v2AccumSlot].get() : m_pTexV2AccumFrame.get();
+ 	{
+-		if (m_passV2AccumAdd.IsDirty(m_v2AccumGeneration, m_v2AccumSlot, pTarget->GetTextureID()))
++		if (m_passV2AccumAdd.IsDirty(m_v2AccumGeneration, pFrame->GetTextureID(), pTarget->GetTextureID()))
+ 		{
+-			static CCryNameTSCRC techAdd("MotionBlurV2AccumAdd");
+ 			m_passV2AccumAdd.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
+ 			m_passV2AccumAdd.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+ 			m_passV2AccumAdd.SetTechnique(pShader, techAdd, 0);
+-			m_passV2AccumAdd.SetRenderTarget(0, m_pTexV2Accum[m_v2AccumSlot]);
+-			m_passV2AccumAdd.SetState(GS_NODEPTHTEST | GS_BLSRC_SRCALPHA | GS_BLDST_ONEMINUSSRCALPHA);
++			m_passV2AccumAdd.SetRenderTarget(0, pFrame);
++			m_passV2AccumAdd.SetState(GS_NODEPTHTEST);
+ 			m_passV2AccumAdd.SetTextureSamplerPair(0, pTarget, EDefaultSamplerStates::PointClamp);
+ 		}
+ 
+-		// The slot stays the mean of its frames
+-		Vec4 params[2] = { Vec4(1.0f / m_v2AccumCount[m_v2AccumSlot], 0, 0, 0), Vec4(0, 0, 0, 0) };
++		Vec4 params[3] = { Vec4(1, 0, 0, 0), Vec4(0, 0, 0, 0), Vec4(0, 0, 0, 0) };
+ 		m_passV2AccumAdd.BeginConstantUpdate();
+-		m_passV2AccumAdd.SetConstantArray(accumName, params, 2, eHWSC_Pixel);
++		m_passV2AccumAdd.SetConstantArray(accumName, params, 3, eHWSC_Pixel);
+ 		m_passV2AccumAdd.Execute();
+ 	}
++	if (!bAlone)
++	{
++		if (m_passV2AccumBlend.IsDirty(m_v2AccumGeneration, m_v2AccumSlot))
++		{
++			m_passV2AccumBlend.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
++			m_passV2AccumBlend.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
++			m_passV2AccumBlend.SetTechnique(pShader, techAdd, 0);
++			m_passV2AccumBlend.SetRenderTarget(0, m_pTexV2Accum[m_v2AccumSlot]);
++			m_passV2AccumBlend.SetState(GS_NODEPTHTEST | GS_BLSRC_SRCALPHA | GS_BLDST_ONEMINUSSRCALPHA);
++			m_passV2AccumBlend.SetTextureSamplerPair(0, m_pTexV2AccumFrame, EDefaultSamplerStates::PointClamp);
++		}
++
++		// The slot stays the mean of its frames
++		Vec4 params[3] = { Vec4(1.0f / m_v2AccumCount[m_v2AccumSlot], 0, 0, 0), Vec4(0, 0, 0, 0), Vec4(0, 0, 0, 0) };
++		m_passV2AccumBlend.BeginConstantUpdate();
++		m_passV2AccumBlend.SetConstantArray(accumName, params, 3, eHWSC_Pixel);
++		m_passV2AccumBlend.Execute();
++	}
+ 
+ 	// From the newest slot back until the shutter time is used up
+ 	float weights[eV2AccumSlots] = {};
+@@ -427,6 +455,16 @@ void CMotionBlurStage::ExecuteV2Accumulate(float frames, bool bCut)
+ 		remaining -= w;
+ 		sum += w;
+ 	}
++	for (int i = 0; i < eV2AccumSlots; ++i)
++		weights[i] /= sum;
++
++	// Minus this frame: from its slot when it is alone there, else from its own texture
++	float frameWeight = -1.0f;
++	if (bAlone)
++	{
++		weights[m_v2AccumSlot] -= 1.0f;
++		frameWeight = 0.0f;
++	}
+ 
+ 	{
+ 		if (m_passV2AccumResolve.IsDirty(m_v2AccumGeneration, pTarget->GetTextureID()))
+@@ -436,17 +474,19 @@ void CMotionBlurStage::ExecuteV2Accumulate(float frames, bool bCut)
+ 			m_passV2AccumResolve.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
+ 			m_passV2AccumResolve.SetTechnique(pShader, techResolve, 0);
+ 			m_passV2AccumResolve.SetRenderTarget(0, pTarget);
+-			m_passV2AccumResolve.SetState(GS_NODEPTHTEST);
++			m_passV2AccumResolve.SetState(GS_NODEPTHTEST | GS_BLSRC_ONE | GS_BLDST_ONE);
+ 			m_passV2AccumResolve.SetTextureSamplerPair(0, m_pTexV2Accum[0], EDefaultSamplerStates::PointClamp);
+ 			for (int i = 1; i < eV2AccumSlots; ++i)
+ 				m_passV2AccumResolve.SetTexture(i, m_pTexV2Accum[i]);
++			m_passV2AccumResolve.SetTexture(eV2AccumSlots, m_pTexV2AccumFrame);
+ 		}
+ 
+-		Vec4 params[2];
+-		params[0] = Vec4(weights[0], weights[1], weights[2], weights[3]) / sum;
+-		params[1] = Vec4(weights[4], weights[5], weights[6], weights[7]) / sum;
++		Vec4 params[3];
++		params[0] = Vec4(weights[0], weights[1], weights[2], weights[3]);
++		params[1] = Vec4(weights[4], weights[5], weights[6], weights[7]);
++		params[2] = Vec4(frameWeight, 0, 0, 0);
+ 		m_passV2AccumResolve.BeginConstantUpdate();
+-		m_passV2AccumResolve.SetConstantArray(accumName, params, 2, eHWSC_Pixel);
++		m_passV2AccumResolve.SetConstantArray(accumName, params, 3, eHWSC_Pixel);
+ 		m_passV2AccumResolve.Execute();
+ 	}
+ }
+diff --git a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+index fdfb66c3..9d892ce5 100644
+--- a/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
++++ b/Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
+@@ -31,6 +31,7 @@ public:
+ 		, m_passV2HalfPostFilter(&graphicsPipeline)
+ 		, m_passV2Upsample(&graphicsPipeline)
+ 		, m_passV2AccumAdd(&graphicsPipeline)
++		, m_passV2AccumBlend(&graphicsPipeline)
+ 		, m_passV2AccumResolve(&graphicsPipeline) {}
+ 
+ 	bool IsStageActive(EShaderRenderingFlags flags) const final
+@@ -77,8 +78,10 @@ private:
+ 	bool  PrepareV2AccumResources(int width, int height);
+ 	void  ExecuteV2Accumulate(float frames, bool bCut);
+ 	CFullscreenPass      m_passV2AccumAdd;
++	CFullscreenPass      m_passV2AccumBlend;
+ 	CFullscreenPass      m_passV2AccumResolve;
+ 	_smart_ptr<CTexture> m_pTexV2Accum[eV2AccumSlots];
++	_smart_ptr<CTexture> m_pTexV2AccumFrame;                  // this frame alone, when its slot holds more than it
+ 	float                m_v2AccumCount[eV2AccumSlots] = {};  // frames in each slot
+ 	int                  m_v2AccumSlot = 0;                   // the one being filled
+ 	int                  m_v2AccumFrame = -1;                 // frame of the last call
+diff --git a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+index 4caf64fd..99ec53e7 100644
+--- a/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
++++ b/Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
+@@ -936,7 +936,8 @@ technique MotionBlurV2PostFilter
+ // Shutter open longer than a frame: the frames of the shutter time,
+ // each blurred over its own time step, are averaged. Eight slots hold them.
+ 
+-float4 vMBv2Accum[2]; // add: [0].x = share of the new frame in its slot. Resolve: the weights of the eight slots
++float4 vMBv2Accum[3]; // add: [0].x = share of the new frame in its slot. Resolve: the weights of the
++                      // eight slots and, in [2].x, of the texture that holds this frame alone
+ 
+ Texture2D<float4> MBv2A_Slot0 : register(t0);
+ Texture2D<float4> MBv2A_Slot1 : register(t1);
+@@ -946,24 +947,32 @@ Texture2D<float4> MBv2A_Slot4 : register(t4);
+ Texture2D<float4> MBv2A_Slot5 : register(t5);
+ Texture2D<float4> MBv2A_Slot6 : register(t6);
+ Texture2D<float4> MBv2A_Slot7 : register(t7);
++Texture2D<float4> MBv2A_Frame : register(t8);
+ 
++// Kept finite and inside what the slots' format holds: an infinite value would stay in the
++// average for the whole shutter time.
+ float4 MBv2AccumAddPS(vtxOut IN) : SV_Target0
+ {
+-	return float4(MBv2A_Slot0.Load(int3(IN.WPos.xy, 0)).rgb, vMBv2Accum[0].x);
++	const float3 c = MBv2A_Slot0.Load(int3(IN.WPos.xy, 0)).rgb;
++	return float4(clamp(c, 0.0, 64000.0), vMBv2Accum[0].x);
+ }
+ 
++// Added to the target: the weights of the slots sum to one and this frame counts minus one, so
++// a pixel that is the same in all of them gets zero. Slots without a weight are not read.
+ float4 MBv2AccumResolvePS(vtxOut IN) : SV_Target0
+ {
+ 	const int3 p = int3(IN.WPos.xy, 0);
+-	float3 c = MBv2A_Slot0.Load(p).rgb * vMBv2Accum[0].x;
+-	c += MBv2A_Slot1.Load(p).rgb * vMBv2Accum[0].y;
+-	c += MBv2A_Slot2.Load(p).rgb * vMBv2Accum[0].z;
+-	c += MBv2A_Slot3.Load(p).rgb * vMBv2Accum[0].w;
+-	c += MBv2A_Slot4.Load(p).rgb * vMBv2Accum[1].x;
+-	c += MBv2A_Slot5.Load(p).rgb * vMBv2Accum[1].y;
+-	c += MBv2A_Slot6.Load(p).rgb * vMBv2Accum[1].z;
+-	c += MBv2A_Slot7.Load(p).rgb * vMBv2Accum[1].w;
+-	return float4(c, 1.0);
++	float3 c = 0;
++	[branch] if (vMBv2Accum[0].x != 0.0) c += MBv2A_Slot0.Load(p).rgb * vMBv2Accum[0].x;
++	[branch] if (vMBv2Accum[0].y != 0.0) c += MBv2A_Slot1.Load(p).rgb * vMBv2Accum[0].y;
++	[branch] if (vMBv2Accum[0].z != 0.0) c += MBv2A_Slot2.Load(p).rgb * vMBv2Accum[0].z;
++	[branch] if (vMBv2Accum[0].w != 0.0) c += MBv2A_Slot3.Load(p).rgb * vMBv2Accum[0].w;
++	[branch] if (vMBv2Accum[1].x != 0.0) c += MBv2A_Slot4.Load(p).rgb * vMBv2Accum[1].x;
++	[branch] if (vMBv2Accum[1].y != 0.0) c += MBv2A_Slot5.Load(p).rgb * vMBv2Accum[1].y;
++	[branch] if (vMBv2Accum[1].z != 0.0) c += MBv2A_Slot6.Load(p).rgb * vMBv2Accum[1].z;
++	[branch] if (vMBv2Accum[1].w != 0.0) c += MBv2A_Slot7.Load(p).rgb * vMBv2Accum[1].w;
++	[branch] if (vMBv2Accum[2].x != 0.0) c += MBv2A_Frame.Load(p).rgb * vMBv2Accum[2].x;
++	return float4(c, 0.0);
+ }
+ 
+ technique MotionBlurV2AccumAdd
+-- 
+2.47.1.windows.1
+

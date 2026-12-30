@@ -5,6 +5,7 @@
 #include "D3DPostProcess.h"
 #include "GraphicsPipeline/LensOptics.h"
 #include "GraphicsPipeline/ColorGrading.h"
+#include "GraphicsPipeline/SceneReferredExport.h"
 
 #include <Common/RenderDisplayContext.h>
 
@@ -109,6 +110,18 @@ static const Vec2 vSGSSAA8x8[8] =
 void CPostAAStage::CalculateJitterOffsets(int renderWidth, int renderHeight, CRenderView* pRenderView)
 {
 	pRenderView->m_vProjMatrixSubPixoffset = Vec2(0.0f, 0.0f);
+
+	// An EXR capture that averages several renders per frame brings its own offsets, one per
+	// render and the same set every output frame, whatever the anti-aliasing mode is: the file
+	// is resolved by the average, not by this stage.
+	Vec2 vExportSubSample(0.0f, 0.0f);
+	if (CSceneReferredExport::Get().GetSubFrameJitter(m_graphicsPipeline, vExportSubSample))
+	{
+		const auto& exportDownscale = gRenDev->GetRenderQuality().downscaleFactor;
+		pRenderView->m_vProjMatrixSubPixoffset.x = (vExportSubSample.x * 2.0f / (float)renderWidth)  / exportDownscale.x;
+		pRenderView->m_vProjMatrixSubPixoffset.y = (vExportSubSample.y * 2.0f / (float)renderHeight) / exportDownscale.y;
+		return;
+	}
 
 	// TODO: Support temporal AA in the editor
 	uint32 aaMode = CRenderer::FX_GetAntialiasingType();

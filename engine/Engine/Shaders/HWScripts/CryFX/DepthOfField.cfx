@@ -1950,10 +1950,456 @@ technique Dof
   }
 }
 
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Gather v2 (r_DepthOfFieldGatherMethod 1)
+//
+// Lens model only. Replaces the first gather; the downscale, the second iteration, the sprites
+// and their energy split are the same passes as before.
+//
+// - Tiles of 8x8 half resolution pixels carry the largest near circle, the largest far circle
+//   and the smallest far circle that can matter to a pixel of the tile. A tile in focus copies
+//   its pixel, a tile without foreground skips the near loop.
+// - The 121 taps are a centre and five rings (8, 16, 24, 32, 40). The colour layers have two
+//   more levels, a quarter and an eighth, and the level is taken from the ring spacing, so a
+//   large disc is not 121 copies of the source.
+// - Far layer: a pixel first gathers its own disc, as before. Where the tile holds a larger far
+//   circle, a second, sparser gather over that larger disc collects the more blurred background
+//   around the pixel, and it shows through as far as the pixel's own disc is not covered.
+// - Near layer: the taps that miss the foreground are kept as what lies behind it, and replace
+//   the far layer under a foreground pixel.
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+#define DOFV2_TILE          8
+#define DOFV2_FEAT_CLASSIFY 1
+#define DOFV2_FEAT_MIPS     2
+#define DOFV2_FEAT_SPILL    4
+#define DOFV2_FEAT_FILL     8
+#define DOFV2_FEAT_SMALL    16
+#define DOFV2_FEAT_UNIFORM  32
+
+// x: half resolution pixels of disc radius per unit of circle of confusion
+// y: reach cap of the gather in units
+// z: feature bits (r_DepthOfFieldGatherFeatures), 0 when v2 is off
+// w: debug view (r_DepthOfFieldGatherDebug)
+float4 vDofV2Params;
+// xy: size of the texture a tile or level pass reads, minus 1; size of the tile texture minus 1
+//     in the gather and the composite
+// z:  tile pass: radius of the dilation in tiles
+// w:  tile pass: how far past its own circle a tap can land (astigmatism, coma)
+float4 vDofV2Tile;
+
+Texture2D<float4> DofV2T_Source : register(t0);
+
+float4 DofV2TilePS(vtxOut IN) : SV_Target0
+{
+	const int2 base = int2(IN.WPos.xy) * DOFV2_TILE;
+	const int2 last = int2(vDofV2Tile.xy);
+
+	float nearMax = 0.0;
+	float farMax = 0.0;
+	float farMin = 1e6;
+
+	[loop]
+	for (int y = 0; y < DOFV2_TILE; ++y)
+	{
+		[loop]
+		for (int x = 0; x < DOFV2_TILE; ++x)
+		{
+			const float2 c = DofV2T_Source.Load(int3(min(base + int2(x, y), last), 0)).rg;
+			nearMax = max(nearMax, c.r);
+			farMax = max(farMax, c.g);
+			farMin = min(farMin, c.g);
+		}
+	}
+
+	return float4(nearMax, farMax, farMin, 0.0);
+}
+
+technique DofV2Tile
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = DofV2TilePS();
+    CullMode = None;
+  }
+}
+
+// A neighbouring tile counts when its circle is large enough to reach this tile.
+float4 DofV2TileDilatePS(vtxOut IN) : SV_Target0
+{
+	const int2 p = int2(IN.WPos.xy);
+	const int2 last = int2(vDofV2Tile.xy);
+	const int R = (int)vDofV2Tile.z;
+	const float pxPerUnit = vDofV2Params.x * vDofV2Tile.w;
+	const float cap = vDofV2Params.y;
+
+	const float4 own = DofV2T_Source.Load(int3(p, 0));
+	float nearMax = own.r;
+	float farMax = own.g;
+
+	[loop]
+	for (int y = -R; y <= R; ++y)
+	{
+		[loop]
+		for (int x = -R; x <= R; ++x)
+		{
+			const float4 t = DofV2T_Source.Load(int3(clamp(p + int2(x, y), 0, last), 0));
+			// Shortest distance between the two tiles in half resolution pixels
+			const float dist = max(length(float2(x, y)) - 1.4143, 0.0) * DOFV2_TILE;
+			if (min(t.r, cap) * pxPerUnit > dist)
+				nearMax = max(nearMax, t.r);
+			if (min(t.g, cap) * pxPerUnit > dist)
+				farMax = max(farMax, t.g);
+		}
+	}
+
+	// The smallest far circle among the tiles the far gather of this tile takes samples from
+	float farMin = own.b;
+	const float reach = min(farMax, cap) * pxPerUnit;
+
+	[loop]
+	for (int v = -R; v <= R; ++v)
+	{
+		[loop]
+		for (int u = -R; u <= R; ++u)
+		{
+			const float dist = max(length(float2(u, v)) - 1.4143, 0.0) * DOFV2_TILE;
+			if (dist < reach)
+				farMin = min(farMin, DofV2T_Source.Load(int3(clamp(p + int2(u, v), 0, last), 0)).b);
+		}
+	}
+
+	return float4(nearMax, farMax, farMin, 0.0);
+}
+
+technique DofV2TileDilate
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = DofV2TileDilatePS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Coarser levels of the two colour layers. The texels with the largest circles decide the
+// result: a coarse level is only read by taps far from the pixel, and those only count when
+// their circle is large. Equal circles (or none) give the plain average.
+
+Texture2D<float4> DofV2M_Near : register(t0);
+Texture2D<float4> DofV2M_Far  : register(t1);
+
+struct OutDofV2Level
+{
+	float4 Near : SV_Target0;
+	float4 Far  : SV_Target1;
+};
+
+float4 DofV2Reduce(float4 a, float4 b, float4 c, float4 d)
+{
+	const float cMax = max(max(a.a, b.a), max(c.a, d.a));
+	const float4 w = saturate(float4(a.a, b.a, c.a, d.a) * (4.0 / max(cMax, 1e-4)) - 2.0) + 1e-3;
+	return (a * w.x + b * w.y + c * w.z + d * w.w) / dot(w, 1.0);
+}
+
+OutDofV2Level DofV2LevelPS(vtxOut IN)
+{
+	OutDofV2Level OUT;
+
+	const int2 b = int2(IN.WPos.xy) * 2;
+	const int2 last = int2(vDofV2Tile.xy);
+	const int3 p0 = int3(min(b, last), 0);
+	const int3 p1 = int3(min(b + int2(1, 0), last), 0);
+	const int3 p2 = int3(min(b + int2(0, 1), last), 0);
+	const int3 p3 = int3(min(b + int2(1, 1), last), 0);
+
+	OUT.Near = DofV2Reduce(DofV2M_Near.Load(p0), DofV2M_Near.Load(p1), DofV2M_Near.Load(p2), DofV2M_Near.Load(p3));
+	OUT.Far = DofV2Reduce(DofV2M_Far.Load(p0), DofV2M_Far.Load(p1), DofV2M_Far.Load(p2), DofV2M_Far.Load(p3));
+	return OUT;
+}
+
+technique DofV2Level
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS();
+    PixelShader = DofV2LevelPS();
+    CullMode = None;
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+Texture2D<float4> DofV2G_Tile  : register(t0);
+Texture2D<float4> DofV2G_Near0 : register(t1);
+Texture2D<float4> DofV2G_Far0  : register(t2);
+Texture2D<float4> DofV2G_Near1 : register(t3);
+Texture2D<float4> DofV2G_Far1  : register(t4);
+Texture2D<float4> DofV2G_Near2 : register(t5);
+Texture2D<float4> DofV2G_Far2  : register(t6);
+SamplerState DofV2G_LCSamp     : register(s0);  //LinearClamp
+
+float4 DofV2FetchNear(int level, float2 tc)
+{
+	if (level == 0)
+		return DofV2G_Near0.SampleLevel(DofV2G_LCSamp, tc, 0);
+	if (level == 1)
+		return DofV2G_Near1.SampleLevel(DofV2G_LCSamp, tc, 0);
+	return DofV2G_Near2.SampleLevel(DofV2G_LCSamp, tc, 0);
+}
+
+float4 DofV2FetchFar(int level, float2 tc)
+{
+	if (level == 0)
+		return DofV2G_Far0.SampleLevel(DofV2G_LCSamp, tc, 0);
+	if (level == 1)
+		return DofV2G_Far1.SampleLevel(DofV2G_LCSamp, tc, 0);
+	return DofV2G_Far2.SampleLevel(DofV2G_LCSamp, tc, 0);
+}
+
+// The level whose texels are about as far apart as the taps. Between two levels the choice is
+// dithered with a noise that only depends on the pixel.
+int DofV2Level(float reachUnits, float ringsToEdge, float noise)
+{
+	const float spacing = reachUnits * vDofV2Params.x / ringsToEdge;
+	const float lod = clamp(log2(max(spacing, 1.0)) - 0.5, 0.0, 2.0);
+	return (int)floor(lod + noise);
+}
+
+pixout_dof DofV2PS(vtxOut IN)
+{
+	pixout_dof OUT = (pixout_dof) 0;
+
+	const int nFeatures = (int)vDofV2Params.z;
+	const int nNumTaps = vDofParamsFocus1.z;
+
+	float2 fCocScale = PS_ScreenSize.zw * 2.0;
+	fCocScale *= max(PS_ScreenSize.x / 1920, PS_ScreenSize.y / 1080) * 4;
+
+	// The field dependent pupil, as in DofPS
+	const float fFieldAspect = PS_ScreenSize.x / max(PS_ScreenSize.y, 1.0);
+	const float2 vField = (IN.baseTC.xy * 2 - 1) * float2(fFieldAspect, 1.0) * rsqrt(fFieldAspect * fFieldAspect + 1.0);
+	const float fFieldR = length(vField);
+	const float2 vFieldU = (fFieldR > 1e-4) ? (vField / fFieldR) : float2(1, 0);
+	const float2 vFieldT = float2(-vFieldU.y, vFieldU.x);
+	const float2 vBarrelC = -vFieldU * (vDofFieldPupil.x * fFieldR);
+	const float fSqueezeS = max(vDofFieldPupil2.x, 1.0);
+	const float fComaK = vDofFieldPupil.z * fFieldR;
+	const float fAstigA = vDofFieldPupil.w * fFieldR * fFieldR;
+	const float fAxialS = vDofAxialChromatic.x;
+
+	const float4 cCenterTapNear = DofV2G_Near0.SampleLevel(DofV2G_LCSamp, IN.baseTC.xy, 0);
+	const float4 cCenterTapFar = DofV2G_Far0.SampleLevel(DofV2G_LCSamp, IN.baseTC.xy, 0);
+	const float fCocFar = cCenterTapFar.w;
+
+	const int2 tileCoord = min(int2(IN.WPos.xy) / DOFV2_TILE, int2(vDofV2Tile.xy));
+	const float4 tile = DofV2G_Tile.Load(int3(tileCoord, 0));
+
+	const float fGatherCap = vDofV2Params.y;
+	const float fNearReach = min(tile.r, fGatherCap);
+	const float fFarReach = min(fCocFar, fGatherCap);
+	const float fFarTileReach = min(tile.g, fGatherCap);
+
+	// Tap jitter, as in DofPS
+	const float2 vPixIGN = IN.baseTC.xy * PS_ScreenSize.xy;
+	float2 fIGNFixed = frac(52.9829189 * frac(float2(0.06711056 * vPixIGN.x + 0.00583715 * vPixIGN.y,
+	                                                 0.06711056 * vPixIGN.y + 0.00583715 * vPixIGN.x)));
+	const float2 fIGN = frac(fIGNFixed + frac(vDofLensModel2.z * float2(0.61803398875, 0.38196601125)));
+	const float fJitAmp = vDofLensModel2.y;
+
+	const bool bMips = (nFeatures & DOFV2_FEAT_MIPS) != 0;
+	const bool bClassify = (nFeatures & DOFV2_FEAT_CLASSIFY) != 0;
+
+	// A quarter of a half resolution pixel: below that every tap lands on the pixel itself
+	const float fFocusEps = 0.25 / vDofV2Params.x;
+
+	//////////////////////////////////////////////////////////////////////////
+	// Near layer
+
+	float4 cAccNear = 0;
+	float4 caccNear = 0;
+	float fNearAlphaNum = 0;
+	float fNearAlphaDen = 0;
+	float4 cFill = 0;
+
+	[branch] if (tile.r > 0.0)
+	{
+		const int nLevel = bMips ? DofV2Level(fNearReach, 5.5, fIGNFixed.x) : 0;
+		const float fSoft = 0.25 * (float)(1 << nLevel);
+
+		[loop] for (int t = 0; t < nNumTaps; t++)
+		{
+			const float2 offset = g_Taps[t].xy;
+			const float2 x = float2(offset.x * fSqueezeS, offset.y);
+			const float2 xj = LensTapJitter(x, g_Taps[t].z, fIGN, (float)t, fJitAmp);
+
+			// In front of focus the astigmatic ellipse is the far one turned by 90 degrees
+			const float aNear = -fAstigA;
+			float2 xn = vFieldU * dot(xj, vFieldU) * (1 + aNear) + vFieldT * dot(xj, vFieldT) * (1 - aNear);
+			xn += vFieldU * (fComaK * dot(xj, xj));
+
+			const float2 vLanded = float2(xn.x / fSqueezeS, xn.y);
+			const float4 cn = DofV2FetchNear(nLevel, IN.baseTC.xy + fNearReach * fCocScale * vLanded);
+
+			const float fTapR = fNearReach * length(vLanded);
+			const float fTapCoC = min(cn.w, fGatherCap);
+			const float fCov = saturate((fTapCoC - fTapR) / fSoft + 0.5);
+			const float fCocD = max(fTapCoC, 0.125);
+			const float fDens = 1.0 / (fCocD * fCocD);
+			const float fIsNear = (fTapCoC > 0.01) ? 1.0 : 0.0;
+			const float4 vPupil = LensPupil(xj, vBarrelC, -1.0, fAxialS);
+			const float4 wLens = (fCov * fIsNear * fDens) * vPupil;
+
+			cAccNear += float4(cn.rgb * wLens.rgb, cn.w * wLens.a);
+			caccNear += wLens;
+
+			const float fNearDensity = (fNearReach * fNearReach) / (fCocD * fCocD);
+			fNearAlphaNum += fCov * fIsNear * vPupil.a * fNearDensity;
+			fNearAlphaDen += vPupil.a;
+
+			// What the pupil sees past the foreground
+			cFill += float4(cn.rgb, 1.0) * ((1.0 - fIsNear) * vPupil.a);
+		}
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	// Far layer
+
+	float4 cAccFar = 0;
+	float4 caccFar = 0;
+	// How much of the pixel's own disc is covered by surfaces that are not behind it
+	float fOwnCoverNum = 0;
+	float fOwnCoverDen = 0;
+
+	const bool bFarInFocus = bClassify && (tile.g < fFocusEps);
+
+	// A tile where every far circle in reach is about the same size and nothing stands in front:
+	// there is no edge between differently blurred surfaces for the taps to resolve, so the first
+	// three rings, spread over the disc and reading a coarser level, do for it - 49 taps for 121.
+	const bool bFarUniform = bClassify && bMips && (nFeatures & DOFV2_FEAT_UNIFORM) != 0 &&
+	                         nNumTaps > 49 && tile.r <= 0.0 && tile.b >= tile.g * 0.75;
+	const int nFarTaps = bFarUniform ? 49 : nNumTaps;
+	const float fFarRings = bFarUniform ? 3.5 : 5.5;
+	const float fFarSpread = 5.5 / fFarRings;
+
+	[branch] if (!bFarInFocus)
+	{
+		const int nLevel = bMips ? DofV2Level(fFarReach, fFarRings, fIGNFixed.y) : 0;
+		const float fSoft = 0.25 * (float)(1 << nLevel);
+
+		[loop] for (int t = 0; t < nFarTaps; t++)
+		{
+			const float2 offset = g_Taps[t].xy * fFarSpread;
+			const float2 x = float2(offset.x * fSqueezeS, offset.y);
+			const float2 xj = LensTapJitter(x, g_Taps[t].z, fIGN, (float)t, fJitAmp * fFarSpread);
+
+			const float aFar = fAstigA;
+			float2 xf = vFieldU * dot(xj, vFieldU) * (1 + aFar) + vFieldT * dot(xj, vFieldT) * (1 - aFar);
+			xf += vFieldU * (fComaK * dot(xj, xj));
+
+			const float2 vLanded = float2(xf.x / fSqueezeS, xf.y);
+			const float4 cf = DofV2FetchFar(nLevel, IN.baseTC.xy + fFarReach * fCocScale * vLanded);
+
+			const float fTapR = fFarReach * length(vLanded);
+			const float fTapCoC = min(cf.w, fGatherCap);
+			const float fCov = saturate((fTapCoC - fTapR) / fSoft + 0.5);
+			const float fCocD = max(fTapCoC, 0.125);
+			// Relative to the disc the taps are spread over, so that the weights of this loop and
+			// of the wider one below are the same quantity
+			const float fDens = (fFarReach * fFarReach + 0.015625) / (fCocD * fCocD);
+			const float4 vPupil = LensPupil(xj, vBarrelC, 1.0, fAxialS);
+			const float4 wLens = (fCov * fDens) * vPupil;
+
+			cAccFar += float4(cf.rgb * wLens.rgb, cf.w * wLens.a);
+			caccFar += wLens;
+
+			// A tap whose circle just reaches the pixel covers it here: a surface in focus, where
+			// every tap is the pixel itself, has to come out as fully covered
+			const float fNotBehind = saturate((fFarReach * 1.25 + 0.25 - fTapCoC) * 4.0);
+			fOwnCoverNum += saturate((fTapCoC - fTapR) / fSoft + 1.0) * fNotBehind * vPupil.a;
+			fOwnCoverDen += vPupil.a;
+		}
+
+		// More blurred background around a less blurred pixel. Only the first three rings, spread
+		// over the whole of the larger disc.
+		[branch] if ((nFeatures & DOFV2_FEAT_SPILL) != 0 && fFarTileReach > fFarReach * 1.3 + 2.0 * fFocusEps)
+		{
+			const int nSpillTaps = min(nNumTaps, 49);
+			const float fSpread = 5.5 / 3.5;
+			const int nLevelS = bMips ? DofV2Level(fFarTileReach, 3.5, fIGNFixed.y) : 0;
+			const float fSoftS = 0.25 * (float)(1 << nLevelS);
+
+			float4 cAccSpill = 0;
+			float4 caccSpill = 0;
+
+			[loop] for (int s = 0; s < nSpillTaps; s++)
+			{
+				const float2 offset = g_Taps[s].xy * fSpread;
+				const float2 x = float2(offset.x * fSqueezeS, offset.y);
+				const float2 xj = LensTapJitter(x, g_Taps[s].z, fIGN, (float)s, fJitAmp * fSpread);
+
+				const float aFar = fAstigA;
+				float2 xf = vFieldU * dot(xj, vFieldU) * (1 + aFar) + vFieldT * dot(xj, vFieldT) * (1 - aFar);
+				xf += vFieldU * (fComaK * dot(xj, xj));
+
+				const float2 vLanded = float2(xf.x / fSqueezeS, xf.y);
+				const float4 cs = DofV2FetchFar(nLevelS, IN.baseTC.xy + fFarTileReach * fCocScale * vLanded);
+
+				const float fTapR = fFarTileReach * length(vLanded);
+				const float fTapCoC = min(cs.w, fGatherCap);
+				const float fCov = saturate((fTapCoC - fTapR) / fSoftS + 0.5);
+				// The pixel's own disc belongs to the loop above
+				const float fOutside = saturate((fTapR - fFarReach) / fSoftS + 0.5);
+				const float fCocD = max(fTapCoC, 0.125);
+				const float fDens = (fFarTileReach * fFarTileReach) / (fCocD * fCocD);
+				const float4 vPupil = LensPupil(xj, vBarrelC, 1.0, fAxialS);
+				const float4 wLens = (fCov * fOutside * fDens) * vPupil;
+
+				cAccSpill += float4(cs.rgb * wLens.rgb, cs.w * wLens.a);
+				caccSpill += wLens;
+			}
+
+			// Both sums as a share of the taps of their loop, then the wider one behind the cover
+			const float fOwnCover = (fOwnCoverDen > 1e-6) ? saturate(fOwnCoverNum / fOwnCoverDen) : 1.0;
+			const float fThrough = (1.0 - fOwnCover) * ((float)nFarTaps / (float)nSpillTaps);
+			cAccFar += cAccSpill * fThrough;
+			caccFar += caccSpill * fThrough;
+		}
+	}
+
+	cAccNear = (caccNear > 0) ? cAccNear / max(caccNear, 1e-6) : cCenterTapNear;
+	cAccFar = (caccFar > 0) ? cAccFar / max(caccFar, 1e-6) : cCenterTapFar;
+	cAccNear.a = (fNearAlphaDen > 1e-6) ? saturate(fNearAlphaNum / fNearAlphaDen) : 0.0;
+
+	// Under a foreground pixel the far layer has nothing of its own: the pixel's colour there
+	// is the foreground. What the near taps saw behind it takes its place.
+	if ((nFeatures & DOFV2_FEAT_FILL) != 0 && cCenterTapNear.w > 0.01 && cFill.a > 1e-4)
+		cAccFar.rgb = cFill.rgb / cFill.a;
+
+	OUT.LayerNear = cAccNear;
+	OUT.LayerFar = cAccFar;
+	OUT.CocNearFar.rg = float2(OUT.LayerNear.a, OUT.LayerFar.a);
+
+	return OUT;
+}
+
+technique DofV2
+{
+  pass p0
+  {
+    VertexShader = FullscreenTriVS() PostMotionBlurVS;
+    PixelShader = DofV2PS() HDRPostProcessPS;
+    CullMode = None;
+  }
+}
+
 //////////////////////////////////////////////////////////////////////////////////////////////////
 
 Texture2D<float4> CDOF_Depth         : register(t0);
 Texture2D<float4> CDOF_STarg         : register(t4);
+Texture2D<float4> CDOF_V2Tile        : register(t5);  // gather v2: near max, far max, far min per tile
 SamplerState CDOF_PCSamp             : register(s0);  //PointClamp
 
 Texture2D<float4> CDOF_HDRDoF0       : register(t1);
@@ -1979,13 +2425,54 @@ pixout CompositeDofPS(vtxOut IN)
 	// starts eating the picture the moment the circle of confusion leaves zero, which is why
 	// the focus zone never read sharp. Hold the frame until the disc is bigger than the pixel
 	// it is supposed to be blurring, then hand over within another pixel and a half.
-	const half fFarBlend = (half)LensFarBlend(farCoC.x, PS_ScreenSize.xy);
+	half fFarBlend = (half)LensFarBlend(farCoC.x, PS_ScreenSize.xy);
 	// Straight colour on both layers: the downscale did not premultiply and the gather divided
 	// by its own weight, so there is nothing to undo here.
 	const half fNearBlend = saturate(cLayerNear.a);
 
+	// Gather v2. vDofV2Params.z is 0 without it, and neither block runs.
+	const int nV2Features = (int)vDofV2Params.z;
+	[branch] if ((nV2Features & DOFV2_FEAT_SMALL) != 0)
+	{
+		// A disc of up to a pixel and a half is drawn at full resolution, from the frame itself;
+		// the half resolution layer takes over from there, where it has lost nothing yet.
+		const float fPx = farCoC.x * LensCoCUnitPixels(PS_ScreenSize.xy);
+		[branch] if (fPx > 0.05 && fPx < 3.0)
+		{
+			const float2 d = PS_ScreenSize.zw * 2.0 * (0.6 * min(fPx, 1.5));
+			half4 cSmall = cScene;
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1, -1));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 0, -1));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1, -1));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1,  0));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1,  0));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2(-1,  1));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 0,  1));
+			cSmall += GetTexture2D(CDOF_STarg, CDOF_LCSamp, IN.baseTC.xy + d * float2( 1,  1));
+			cScene = lerp(cScene, cSmall * (1.0 / 9.0), saturate(fPx / 0.75));
+		}
+		fFarBlend = saturate((fPx - 1.5) / 1.5);
+	}
+	// Under a foreground pixel the far layer holds what lies behind the foreground
+	if ((nV2Features & DOFV2_FEAT_FILL) != 0)
+		fFarBlend = max(fFarBlend, (half)LensFarBlend(nearCoC.x, PS_ScreenSize.xy));
+
 	OUT.Color = lerp(cScene, cLayerFar, fFarBlend);
 	OUT.Color = lerp(OUT.Color, cLayerNear, fNearBlend);
+
+	// r_DepthOfFieldGatherDebug 1: the class of the tile
+	if (vDofV2Params.w > 0.5)
+	{
+		const float4 tile = CDOF_V2Tile.Load(int3(min(int2(IN.WPos.xy) / (2 * DOFV2_TILE), int2(vDofV2Tile.xy)), 0));
+		const bool bNear = tile.r > 0.0;
+		const bool bFar = tile.g >= 0.25 / vDofV2Params.x;
+		const bool bMixed = bFar && (tile.b < tile.g * 0.75);
+		const float3 cClass = (!bNear && !bFar) ? float3(0.3, 0.3, 0.3) : float3(bMixed ? 1.0 : 0.0, bFar ? 1.0 : 0.0, bNear ? 1.0 : 0.0);
+		OUT.Color.rgb = lerp(OUT.Color.rgb, cClass * dot(OUT.Color.rgb, 2.0 / 3.0), 0.5);
+		// 2: the three values of the tile, as a share of the reach cap
+		if (vDofV2Params.w > 1.5)
+			OUT.Color.rgb = tile.rgb / vDofV2Params.y;
+	}
 
 	// DIAGNOSTIC (r_DepthOfFieldLensModelDebug, flagged by a negative cap): green = the frame
 	// the lens says is sharp, red = how much of the far layer replaced it, blue = the near

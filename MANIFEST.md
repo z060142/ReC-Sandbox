@@ -1,11 +1,27 @@
 ﻿# Sync manifest
 
 Baseline : main @ a34100a9 (pristine CRYENGINE 5.7.1)
-Dev      : dev @ 5082e112
-Synced   : 2026-12-24 02:28
+Dev      : dev @ 4856a238
+Synced   : 2026-12-31 02:14
 
 ## Commits (newest first)
 
+- 4856a238 feat: motion blur v2 gives back the textures it does not use
+- a64acb90 Revert "feat: r_MotionBlurSharpFrame keeps a moving object solid in a long shutter time"
+- 9adf32de feat: r_MotionBlurSharpFrame keeps a moving object solid in a long shutter time
+- 45e0883c refactor: motion blur v2 reads the HDR target without copying it first
+- 454d7b4b feat: sprite particles leave a trail with motion blur v2
+- 1307655d Revert "feat: motion blur v2 skips the frame average where nothing moved"
+- f18be99e feat: motion blur v2 skips the frame average where nothing moved
+- 1bbe206a refactor: motion blur v2 keeps its frame history in a small format
+- cd24cb71 refactor: drop the comparison switches of motion blur v2
+- 5d208a00 feat: motion blur v2 averages the frames of a shutter time longer than a frame
+- 8861c727 fix: motion blur v2 follows the camera's path over the shutter time
+- 9f0e9e51 fix: motion blur v2 trails behind the object instead of reaching ahead of it
+- 3723a8d8 fix: a one-render EXR sequence waits for the writer instead of stopping
+- af8dcb69 feat: DOF gather v2 can take 49 taps in evenly blurred tiles
+- 166303ba feat: half resolution path for motion blur v2 (r_MotionBlurHalfRes)
+- e02d8b3c feat: motion blur v2, DOF gather v2 and EXR sub-frame capture
 - 5082e112 fix: CineCam crash on quit after a level was loaded
 - 768579fd feat: asset browser thumbnail fix and studio composition
 - 50f34dbf feat: add the CrythonNative Sandbox plugin
@@ -333,6 +349,7 @@ Synced   : 2026-12-24 02:28
 - M	Code/CryEngine/Cry3DEngine/LightEntity.h
 - M	Code/CryEngine/Cry3DEngine/ObjectsTree.cpp
 - M	Code/CryEngine/Cry3DEngine/ObjectsTree.h
+- M	Code/CryEngine/Cry3DEngine/ParticleSystem/Features/FeatureRenderSprites.cpp
 - M	Code/CryEngine/Cry3DEngine/RoadRenderNode.cpp
 - M	Code/CryEngine/Cry3DEngine/SVO/SceneTree.cpp
 - M	Code/CryEngine/Cry3DEngine/ShadowCache.cpp
@@ -400,6 +417,7 @@ Synced   : 2026-12-24 02:28
 - A	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/LPV.h
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/LensOptics.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.cpp
+- M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/MotionBlur.h
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.cpp
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostAA.h
 - M	Code/CryEngine/RenderDll/XRenderD3D9/GraphicsPipeline/PostEffects.cpp
@@ -645,6 +663,7 @@ Synced   : 2026-12-24 02:28
 - M	Engine/Shaders/HWScripts/CryFX/LightVolumes.cfi
 - A	Engine/Shaders/HWScripts/CryFX/MeldDecal.cfx
 - M	Engine/Shaders/HWScripts/CryFX/MobileComposition.cfx
+- M	Engine/Shaders/HWScripts/CryFX/MotionBlur.cfx
 - M	Engine/Shaders/HWScripts/CryFX/MultiLayeredMaterials.cfx
 - M	Engine/Shaders/HWScripts/CryFX/Particles.cfi
 - M	Engine/Shaders/HWScripts/CryFX/PostAA.cfx

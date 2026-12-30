@@ -102,6 +102,10 @@ public:
 	static int CV_r_MotionVectors;
 	static int   CV_r_MotionBlur;
 	static int   CV_r_MotionBlurQuality;
+	static int   CV_r_MotionBlurMethod;
+	static int   CV_r_MotionBlurDebug;
+	static int   CV_r_MotionBlurPostFilter;
+	static int   CV_r_MotionBlurHalfRes;
 	static int   CV_r_MotionBlurGBufferVelocity;
 	static float CV_r_MotionBlurThreshold;
 	static int   CV_r_MaxFrameLatency;
@@ -423,6 +427,10 @@ public:
 	static float CV_r_DofLensModelSplatMaxCoC;
 	static int   CV_r_DofLensModelDebug;
 	static float CV_r_DofLensModelJitter;
+	static int   CV_r_DofGatherMethod;
+	static float CV_r_DofGatherMaxCoC;
+	static int   CV_r_DofGatherFeatures;
+	static int   CV_r_DofGatherDebug;
 	static int   CV_r_SceneReferred;
 	static int   CV_r_SceneReferredDebug;
 	static int   CV_r_SceneReferredStage;
@@ -438,6 +446,8 @@ public:
 	static int   CV_r_SceneReferredExportCDL;
 	static int   CV_r_SceneReferredExportCurves;
 	static float CV_r_SceneReferredExportFixedStep;
+	static int   CV_r_SceneReferredExportSubFrames;
+	static int   CV_r_SceneReferredExportPupil;
 	static int   CV_r_ShaftAtmosphereCondition;
 	static float CV_r_ShaftAtmosphereRefLength;
 	DeclareStaticConstIntCVar(CV_r_nohwgamma, 2);
@@ -583,6 +593,7 @@ public:
 	static float CV_r_MotionBlurShutterSpeed;
 	static float CV_r_MotionBlurCameraMotionScale;
 	static float CV_r_MotionBlurMaxViewDist;
+	static float CV_r_MotionBlurMaxLength;
 	static float CV_r_cloakLightScale;
 	static float CV_r_cloakTransitionLightScale;
 	static float CV_r_cloakFadeLightScale;

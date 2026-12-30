@@ -84,8 +84,9 @@ pre-ODT buffer to tap.
 
 A **sequence** sets `t_FixedStep` (see `r_SceneReferredExportFixedStep`) and freezes the lens
 model's jitter phase (`r_DepthOfFieldLensModelJitter 2`) for its duration, restoring both on stop.
-A single frame leaves them alone. If the readback or the disk falls behind, the capture stops and
-says so rather than dropping a frame.
+A single frame leaves them alone. A sequence waits for the disk when the writer falls behind;
+if the readback falls behind, the capture stops and says so rather than dropping a frame. With `r_SceneReferredExportSubFrames` above 1 each file is
+the average of several renders spread over the shutter.
 
 What is written is decided by the four `r_SceneReferredExport*` cvars below, all latched at the
 moment the capture starts. The full procedure, the metadata list and the Resolve/OCIO round trip
@@ -373,6 +374,85 @@ Two existing cvars change what they mean while the switch is on:
 | Default | 0.0333 (30 fps) |
 | Purpose | The frame time a capturing **sequence** forces; `t_FixedStep` is saved on start and restored on stop. Outside the editor nothing else locks frame time - `capture_frames` does not, whatever its name suggests - so without this a sequence is one file per rendered frame at whatever rate the machine managed, and N frames is not N/fps seconds. An EXR sequence is a timed artefact or it cannot be conformed. 0 = leave `t_FixedStep` alone and accept that the result has no cadence. |
 
+### r_SceneReferredExportSubFrames
+
+| | |
+| --- | --- |
+| Default | 1 |
+| Purpose | How many renders a capturing **sequence** averages into one file. 1 = one render per file, as before. With N > 1 the N renders are spread evenly over the time the camera shutter is open and averaged in linear ACEScg, after motion blur and before bloom, the glare family and the tone map, which then run once on the average. Motion blur becomes an integral over the shutter (rotation, curved paths, shadows, reflections and particles included), and because every render carries its own sub-pixel offset the file is anti-aliased - a one-render EXR has no anti-aliasing at all, its tap sits ahead of PostAA. Latched when the capture starts; `rec_CaptureEXRFrame` ignores it. |
+
+What it does to the session while it runs, all restored on stop:
+
+- **Time.** `t_FixedStep` changes every frame: `shutter / N` between the renders of one file, one
+  long step over the closed part of the shutter, and three renders after that long step which are
+  not summed (a physics body is drawn one frame behind the step that moved it, so the long step
+  must be out of every object's history before the sum starts). A file therefore costs N + 3
+  renders, and exactly `r_SceneReferredExportFixedStep` of scene time. `t_Smoothing` is held at 0,
+  and so is `sys_physics_enable_MT`: physics is stepped by the main thread, because the physics
+  thread answers a step that takes longer to compute than the time it stands for with a step of
+  20 ms, which throws every body forward in the middle of an exposure.
+- **Step size.** Every step is a whole number of physics time granules (`p_time_granularity`,
+  0.1 ms), because the physics world rounds each step to that and would otherwise run fast or
+  slow. 1.25 ms becomes 1.2 and 1.3 in turn, each render weighted by its own step, and the
+  pattern is the same in every file. No step is shorter than 0.2 ms: the main thread's physics
+  update does nothing with a frame of 0.1 ms or less. N is therefore limited to
+  `shutter / 0.2 ms` - 100 at 1/50 s, 20 at 1/250 s - and lowered with a log line if asked for
+  more.
+- **Shutter.** The Cinematic Camera's Shutter Denominator; without a camera,
+  `1 / r_MotionBlurShutterSpeed`. A shutter longer than the frame is refused. A shutter as long
+  as the frame has no closed part and costs exactly N renders.
+- **Motion blur.** Each render blurs over its own step only, to close the gap to the next one. With
+  the camera's motion blur off the renders are summed as they are, which shows as N separate
+  copies on anything that moves more than a pixel per step.
+- **Jitter.** The projection offset and the lens model's tap phase step with the render and repeat
+  in every file, so both converge inside a file and do not flicker from file to file.
+
+The capture **stops and says why** when the time step it finds is not the one it planned - the
+game was paused by something that also stops the timer, or something else writes `t_FixedStep`
+(a TrackView sequence with a TimeWarp or FixedTimeStep track does, every frame).
+
+Not covered: effects that advance per rendered frame rather than per second - SVOGI updates,
+temporal filters, the depth of field focus smoother - run N + 3 times as often per second of scene
+time. Depth of field is the real-time gather in every render unless
+[`r_SceneReferredExportPupil`](#r_scenereferredexportpupil) is on.
+
+### r_SceneReferredExportPupil
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | Depth of field of a sub-frame capture by sampling the aperture. 0 = every render keeps the real-time depth of field. 1 = each of the N renders of `r_SceneReferredExportSubFrames` is taken through its own point of the lens opening, so the average is an integral over the lens: what is behind a blurred foreground is seen, edges have no gather artefacts, and the blur is not limited by the gather's reach. Latched when the capture starts; does nothing with one render per file. |
+
+Needs the Cinematic Camera's Lens Model depth of field: focal length, aperture, focus distance and
+sensor come from it, and the blur has the size the real-time path gives the same lens. Without it
+the capture says so in the log and the renders are not moved.
+
+- **How.** The camera is moved inside the lens opening and given an off-centre frustum that keeps
+  the focus plane where it was - what the stereo renderer does for an eye. The previous frame's
+  camera is moved to the same point, so the motion vectors carry no parallax. Culling, shadows and
+  recursive passes keep the camera on the lens axis.
+- **Points.** N points spread evenly over the opening, through the same mappings as the gather's
+  taps: the iris polygon with its blade count, curvature and rotation, or the shape mask. The same
+  set in every file, in a fixed shuffled order, so that a point's place in time says nothing about
+  its place on the lens.
+- **What each render keeps.** A depth of field of `1 / sqrt(N)` of the size, which is the disc one
+  point stands for; it closes the gaps between the N copies. At 16 points that is a quarter, at 64
+  an eighth. Use 64 or more for a large blur; 16 is already free of the gather's edge artefacts.
+- **Cat-eye.** Applied in the sum: a render counts at a pixel as far as its point of the opening
+  clears the lens barrel there, with the gather's own barrel and field vector. Behind the focus
+  plane the clipped side is the one the real-time path clips; in front of it the blur is
+  point-mirrored, as through a real lens (the real-time gather uses one orientation on both
+  sides). The same holds for a shape mask.
+- **Not sampled.** Coma, astigmatism, spherical and axial chromatic aberration and field curvature
+  are off in such a capture, and the log says so once. Edge softness, the anamorphic squeeze and
+  the sprite bokeh stay.
+- **In the file.** `rec/pupilSampling = 1`.
+
+Limits: an object that is entirely outside the frame is still culled, so a strongly blurred
+foreground does not reach in from beyond the frame edge (the real-time path has the same limit).
+Screen-space effects that read the previous render - reflections, temporal filters - read one
+taken through another point of the lens.
+
 ### r_ShaftAtmosphereCondition
 
 | | |
@@ -558,6 +638,141 @@ widens to the whole depth range rather than tinting nothing.
 Driven by the plugin while the component's **Enable Motion Blur** is on: set to the Camera Body
 `Shutter (1/x s)` denominator (1/50 = the classic 180 degree film look), restored when the
 camera stops driving. `r_MotionBlur` is set to 2 if it was 0.
+
+Two stock limits are lifted for the same time and restored with it, so that a slow shutter
+actually shows: `r_MotionBlurCameraMotionScale` is raised to 1 (default 0.2; it caps the length
+of the camera blur at that fraction of 1/20 of the screen, about 19 px at 1080p), and
+`r_MotionBlurMaxViewDist` is raised to 100 (default 16; objects farther than this many metres
+do not blur). Both are only raised, never lowered: a larger value set from the console stays.
+
+### r_MotionBlurMethod
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | Motion blur filter: 0 stock, 1 v2. |
+
+Set to 1 by the plugin when the camera starts driving the motion blur and restored with the
+other motion blur cvars. It is set once, not held: type `r_MotionBlurMethod 0` while the camera
+is active to compare with the stock filter.
+
+The v2 filter measures everything in pixels, so both axes blur alike; works on 32 pixel tiles
+that carry a second direction; skips tiles that do not move; keeps a sharp background behind a
+moving object and a sharp object in front of a moving background with a depth tolerance that
+grows with the depth. Its reach is `r_MotionBlurMaxLength`, and `r_MotionBlurCameraMotionScale`
+does not apply to it. `r_MotionBlurQuality` 0 / 1 / 2 takes 6 / 8 / 12 sample pairs per direction.
+
+The trail lies behind the object, as on film: it ends where the object is in this frame and
+covers where it came from while the shutter was open.
+
+When the shutter is open longer than a frame, every frame is blurred over its own time step and
+the frames of the shutter time are averaged, so the trail is the path that was really taken,
+curved or not. The frames are kept in eight textures of the size of the HDR target (16 bit
+float, about 130 MB at 1080p), created the first time they are needed; when the shutter time
+is longer than seven frames a texture holds the mean of several frames in a row. The history
+starts again when the view turns by more than 30 degrees in one frame. An EXR capture that
+averages sub-frames does not use it.
+
+The textures of the v2 filter, of its half resolution path and of the frame history are each
+given back when they were not used for 120 frames, and created again when they are needed.
+
+### r_MotionBlurMaxLength
+
+| | |
+| --- | --- |
+| Default | 0.05 |
+| Purpose | Longest trail of the v2 filter, as a fraction of the picture width (96 px at 1920). |
+
+### r_MotionBlurPostFilter
+
+| | |
+| --- | --- |
+| Default | 1 |
+| Purpose | Small filter after the v2 motion blur that removes the checkerboard of its two sample phases. |
+
+Only mixes pixels that are both blurred; a sharp pixel next to a smear is left as it is. Set to 0
+to see the raw sample pattern.
+
+### r_MotionBlurHalfRes
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | The v2 filter works at half resolution where the trail is long. |
+
+Applies to 32 pixel tiles whose trail reaches more than 16 pixels to either side; shorter trails
+and still tiles are filtered at full resolution as before. Inside such a tile a pixel that does
+not move itself keeps its full resolution colour, and only what smears over it comes from half
+resolution. What is lost is detail across the direction of motion inside the blurred object: a
+one pixel line that runs along the motion comes out two pixels wide and fainter. Where a fast
+object passes over a still background, a line one or two pixels wide along the edge the trail
+starts from keeps the background unblurred. Off by default; `r_MotionBlurDebug 1` tints the tiles it
+applies to blue.
+
+### r_MotionBlurDebug
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | Debug views of the v2 filter. |
+
+1 tile class (green uniform, yellow one direction, red two directions, untouched = still; tinted
+blue where `r_MotionBlurHalfRes` filters at half resolution),
+2 length of the primary (red) and secondary (green) tile velocity, 3 foreground opacity,
+10 test pattern: every pixel pans horizontally at the full length, 20 test pattern: roll about
+the picture centre, 30 test pattern: only what is nearer than 10 m pans (a moving object over a
+still background), 40 test pattern: only what is farther than 10 m pans (a tracked object over a
+moving background). The test patterns replace the real velocities, so they blur a picture that
+stands still, and they add to a view: 21 shows the tile classes of the roll.
+
+### r_DepthOfFieldGatherMethod
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | First gather of the Lens Model depth of field: 0 the 11x11 grid kernel, 1 v2. |
+
+The camera sets it to 1 once when Lens Model DOF starts driving and puts the old value back
+when it stops. It is not held every frame, so typing `r_DepthOfFieldGatherMethod 0` while the
+camera is active compares the two. Without the lens model the cvar does nothing.
+
+What v2 does differently: tiles in focus are copied and tiles without foreground skip the near
+loop; the 121 taps are a centre and five rings that read a quarter and an eighth resolution
+level of the layers when the disc is large; blurred background shows around a less blurred
+surface; what lies behind a blurred foreground is filled in; and a disc of up to a pixel and a
+half is drawn at full resolution. The sprites and their energy split are untouched.
+
+### r_DepthOfFieldGatherMaxCoC
+
+| | |
+| --- | --- |
+| Default | 16 |
+| Purpose | Largest circle of confusion the v2 gather reaches, in gather units (about 4 px of radius per unit at 1080p). |
+
+Never below `r_DepthOfFieldLensModelMaxCoC`, at most 32. The stock gather keeps its own cap.
+
+### r_DepthOfFieldGatherFeatures
+
+| | |
+| --- | --- |
+| Default | 31 |
+| Purpose | The parts of the v2 gather, as a sum, for comparing them one at a time. |
+
+1 tile classes, 2 coarser levels of the layers, 4 blurred background around a less blurred
+surface, 8 fill behind a blurred foreground, 16 full resolution kernel for small discs,
+32 fewer taps (49 for 121) in tiles whose background is evenly blurred and has nothing in front
+of it. 32 is not part of the default: it needs 1 and 2, and is there to be compared.
+
+### r_DepthOfFieldGatherDebug
+
+| | |
+| --- | --- |
+| Default | 0 |
+| Purpose | Debug views of the v2 gather. |
+
+1 tile class: grey in focus (copied), blue foreground, green background, red added where the
+far circles of a tile differ. 2 what the tile holds as a share of the reach cap: red largest
+near circle, green largest far circle, blue smallest far circle.
 
 ## Diagnostic
 

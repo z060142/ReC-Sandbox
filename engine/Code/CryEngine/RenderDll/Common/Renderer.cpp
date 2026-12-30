@@ -16,6 +16,7 @@
 #include "Textures/TextureStreamPool.h"
 #include "Textures/TextureCompiler.h"                 // CTextureCompiler
 #include "GraphicsPipeline/ShadowMap.h"
+#include "GraphicsPipeline/SceneReferredExport.h"
 
 #include "PostProcess/PostEffects.h"
 #include "RendElements/CRELensOptics.h"
@@ -5005,6 +5006,11 @@ void CRenderer::SyncMainWithRender()
 			SetAnimationTime(time);
 		}
 	}
+
+	// The EXR capture's sub-frame schedule: the one place where the main thread knows the time
+	// step of the frame it has just submitted and the render thread is not running. One branch
+	// when no sub-frame capture is armed.
+	CSceneReferredExport::Get().SyncSubFrames();
 
 	const uint numListeners = m_syncMainWithRenderListeners.size();
 	for (uint i = 0; i < numListeners; ++i)
