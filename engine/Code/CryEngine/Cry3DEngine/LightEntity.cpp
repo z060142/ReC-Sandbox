@@ -555,7 +555,7 @@ int CLightEntity::UpdateGSMLightSourceWideDepthFrustum(int nFrustumIndex, const 
 	if (pWideDepth && pResolution && pNearDistance && pFarDistance && pSsdo && pSsdoMethod && pSsdoRadius && passInfo.IsGeneralPass())
 	{
 		const int method = pSsdoMethod->GetIVal();
-		if (pSsdo->GetIVal() != 0 && (method == 1 || method == 2))
+		if (pSsdo->GetIVal() != 0 && (method == 1 || method == 2 || method == 4))
 			nLayerCount = clamp_tpl(pWideDepth->GetIVal(), 0, 2);
 	}
 

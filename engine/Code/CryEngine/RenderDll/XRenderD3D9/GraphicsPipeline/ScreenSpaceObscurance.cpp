@@ -29,7 +29,7 @@ void CScreenSpaceObscuranceStage::Update()
 	if (CRendererCVars::CV_r_ssdo)
 	{
 		// Only the original SSDO supports half resolution output
-		const bool bLowResOutput = (GetMethod() == eMethod_SSDO) && (CRendererCVars::CV_r_ssdoHalfRes == 3);
+		const bool bLowResOutput = IsNativeOutput() && (CRendererCVars::CV_r_ssdoHalfRes == 3);
 
 		CClearSurfacePass::Execute(m_graphicsPipelineResources.m_pTexSceneNormalsBent, Clr_Median);
 		CClearSurfacePass::Execute(m_graphicsPipelineResources.m_pTexSceneSpecularTmp[bLowResOutput], Clr_Median);
@@ -41,7 +41,8 @@ void CScreenSpaceObscuranceStage::Execute()
 	PROFILE_LABEL_SCOPE("DIRECTIONAL_OCC");
 
 	const EMethod method = GetMethod();
-	const bool bLowResOutput = (method == eMethod_SSDO) && (CRendererCVars::CV_r_ssdoHalfRes == 3);
+	const bool bNativeOutput = IsNativeOutput();
+	const bool bLowResOutput = bNativeOutput && (CRendererCVars::CV_r_ssdoHalfRes == 3);
 	CTexture* CRendererResources__s_ptexSceneSpecular = m_graphicsPipelineResources.m_pTexSceneSpecularTmp[bLowResOutput];
 
 	CShader* pShader = CShaderMan::s_shDeferredShading;
@@ -50,12 +51,16 @@ void CScreenSpaceObscuranceStage::Execute()
 	const bool bHMAOEnabled = (heightMapAO != nullptr) && (CRendererCVars::CV_r_HeightMapAO > 0);
 
 	// Obscurance generation
-	if (method != eMethod_SSDO)
+	if (!bNativeOutput)
 	{
 		ExecuteOccluderMethods(method, CRendererResources__s_ptexSceneSpecular);
 	}
 	else
 	{
+		// The ray masks of CORTDO for the voxel GI, next to the picture of the original SSDO
+		if (method == eMethod_SSDOMasks && CRendererCVars::CV_r_ssdoCTVoxelHandoff != 0)
+			ExecuteOccluderMethods(eMethod_CORTDO, m_graphicsPipelineResources.m_pTexSceneSpecularTmp[0], true);
+
 		uint64 rtMask = 0;
 		rtMask |= CRendererCVars::CV_r_ssdoHalfRes ? g_HWSR_MaskBit[HWSR_SAMPLE0] : 0;
 		rtMask |= bHMAOEnabled ? g_HWSR_MaskBit[HWSR_SAMPLE1] : 0;
@@ -141,7 +146,7 @@ void CScreenSpaceObscuranceStage::Execute()
 	}
 
 	// Filtering pass
-	if (method != eMethod_SSDO)
+	if (!bNativeOutput)
 	{
 		// The occluder based methods filter their own output
 	}
@@ -468,7 +473,7 @@ int CScreenSpaceObscuranceStage::ExecuteWideDepthPack(const SRenderViewInfo& vie
 	return numLayers;
 }
 
-void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTexture* pTempTex)
+void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTexture* pTempTex, bool bMasksOnly)
 {
 	PROFILE_LABEL_SCOPE("SSDO_OCCLUDERS");
 
@@ -493,20 +498,17 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 	SRenderViewInfo viewInfo[CCamera::eEye_eCount];
 	m_graphicsPipeline.GenerateViewInfo(viewInfo);
 
-	// With SMAA 2TX and TSAA the anti aliasing of the engine accumulates the image over the jittered frames, the
-	// occlusion included. The own accumulation is for the modes without it, and stays off next to it.
-	// The editor selects its mode with r_AntialiasingModeEditor, see CPostAAStage::Execute.
-	uint32 aaMode = CRenderer::FX_GetAntialiasingType();
-	if (aaMode && gcpRendD3D->IsEditorMode())
-		aaMode = 1U << (eAT_SMAA_1X * CRenderer::CV_r_AntialiasingModeEditor);
-	const bool bEngineTemporalAA = (aaMode & eAT_REQUIRES_SUBPIXELSHIFT_MASK) != 0;
+	// The own accumulation also runs next to the temporal anti aliasing of the engine (SMAA 2TX, TSAA), which then
+	// works on its result.
+	const bool bTemporal = !bMasksOnly && (method != eMethod_Reference) && (CRendererCVars::CV_r_ssdoCTTemporal != 0) && PrepareTemporalResources(width, height);
 
-	const bool bTemporal = (method != eMethod_Reference) && (CRendererCVars::CV_r_ssdoCTTemporal != 0) && !bEngineTemporalAA && PrepareTemporalResources(width, height);
+	// The masks alone go to the voxel GI, which accumulates over frames itself: its rays change every frame
+	const bool bAnimated = bTemporal || bMasksOnly;
 
-	// The sampling pattern is only animated for the own accumulation. The temporal anti aliasing of the engine doesn't
-	// resolve it: with a resting camera an animated pattern left a flicker behind in all of its modes (measured), while
-	// the fixed pattern is as steady as the native SSDO.
-	const uint32 randomSeed = bTemporal ? m_temporalFrame * 2654435761u : 0x9E3779B9u;
+	// The sampling pattern is only animated for the own accumulation. The temporal anti aliasing of the engine alone
+	// doesn't resolve it: with a resting camera an animated pattern left a flicker behind in all of its modes (measured),
+	// while the fixed pattern is as steady as the native SSDO.
+	const uint32 randomSeed = bAnimated ? m_temporalFrame * 2654435761u : 0x9E3779B9u;
 
 	// Mips smaller than this don't contribute anything useful
 	const int lastMip = clamp_tpl(int(logf(float(min(width, height)) / 32.0f) / logf(2.0f)), 0, min(int(m_pTexPackedData->GetNumMips()), kMaxPackedMips) - 1);
@@ -635,12 +637,12 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 	// behind, for the analytic occluders of CORTDO as much as for the ray counting of CORTAO.
 	// With the temporal accumulation the 4x4 pattern is enough per frame: its 16 strata are extended to the full 256
 	// by stepping through the second level over 16 frames, which needs a much smaller spatial filter.
-	const bool bLargePattern = CRendererCVars::CV_r_ssdoCTPattern == 0 ? !bTemporal : (CRendererCVars::CV_r_ssdoCTPattern >= 2);
+	const bool bLargePattern = CRendererCVars::CV_r_ssdoCTPattern == 0 ? !bAnimated : (CRendererCVars::CV_r_ssdoCTPattern >= 2);
 	const int numFilterPasses = bLargePattern ? 2 : 1;
 
 	// Bit reversed order, so that any run of 2, 4 or 8 frames is spread evenly as well
 	static const float s_coarseStrata[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
-	const float coarseStratum = bTemporal ? s_coarseStrata[m_temporalFrame & 15] : 8.0f;
+	const float coarseStratum = bAnimated ? s_coarseStrata[m_temporalFrame & 15] : 8.0f;
 
 	// The last filter pass has to end up in pTargetTex, or in the input of the temporal pass
 	CTexture* pFilteredTex = bTemporal ? m_pTexTemporalCurrent.get() : pTargetTex;
@@ -649,7 +651,7 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 	// Occluder sampling
 	{
 		const bool bGT = method == eMethod_CORTDO;
-		CFullscreenPass& pass = bGT ? m_passGTSampling : m_passCortaoSampling;
+		CFullscreenPass& pass = bMasksOnly ? m_passMasksSampling : (bGT ? m_passGTSampling : m_passCortaoSampling);
 
 		// Ray masks for the voxel GI (r_ssdoCTVoxelHandoff): the masks of 32 rays fit into two 16 bit channels each
 		bool bWriteMasks = bGT && (CRendererCVars::CV_r_ssdoCTVoxelHandoff != 0) && (rayCountIndex == 1);
@@ -667,6 +669,10 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 		}
 		CTexture* pMasksTex = bWriteMasks ? m_pTexRayMasks.get() : nullptr;
 
+		// Nothing to draw without the target of the masks
+		if (bMasksOnly && !bWriteMasks)
+			return;
+
 		// Samples per pixel: 8, 12, 16, 24, 32
 		const int quality = clamp_tpl(CRendererCVars::CV_r_ssdoCTQuality, 0, 4);
 
@@ -674,7 +680,7 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 		rtMask |= (quality & 1) ? g_HWSR_MaskBit[HWSR_SAMPLE0] : 0;
 		rtMask |= (quality & 2) ? g_HWSR_MaskBit[HWSR_SAMPLE1] : 0;
 		rtMask |= (quality & 4) ? g_HWSR_MaskBit[HWSR_SAMPLE3] : 0;
-		rtMask |= bHMAOEnabled ? g_HWSR_MaskBit[HWSR_SAMPLE2] : 0;
+		rtMask |= (bHMAOEnabled && !bMasksOnly) ? g_HWSR_MaskBit[HWSR_SAMPLE2] : 0;
 		rtMask |= (rayCountIndex & 1) ? g_HWSR_MaskBit[HWSR_SAMPLE4] : 0;
 		rtMask |= (rayCountIndex & 2) ? g_HWSR_MaskBit[HWSR_SAMPLE5] : 0;
 
@@ -692,12 +698,13 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 		{
 			static CCryNameTSCRC techCortaoSampling("CORTAO_Sampling");
 			static CCryNameTSCRC techGTSampling("CORTDO_Sampling");
+			static CCryNameTSCRC techMasks("CORTDO_Masks");
 
 			pass.SetPrimitiveFlags(CRenderPrimitive::eFlags_ReflectShaderConstants_PS);
 			pass.SetPrimitiveType(CRenderPrimitive::ePrim_ProceduralTriangle);
-			pass.SetTechnique(pShader, bGT ? techGTSampling : techCortaoSampling, rtMask);
-			pass.SetRenderTarget(0, pSamplingTex);
-			pass.SetRenderTarget(1, pMasksTex);
+			pass.SetTechnique(pShader, bMasksOnly ? techMasks : (bGT ? techGTSampling : techCortaoSampling), rtMask);
+			pass.SetRenderTarget(0, bMasksOnly ? pMasksTex : pSamplingTex);
+			pass.SetRenderTarget(1, bMasksOnly ? nullptr : pMasksTex);
 			pass.SetState(GS_NODEPTHTEST);
 			pass.SetRequirePerViewConstantBuffer(true);
 
@@ -732,10 +739,10 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 		pass.SetConstant(wideLayer0Name, wideLayerParams[0], eHWSC_Pixel);
 		pass.SetConstant(wideLayer1Name, wideLayerParams[1], eHWSC_Pixel);
 
-		if (bGT)
+		if (bGT && !bMasksOnly)
 			pass.SetConstant(gtParamsName, Vec4(float(clamp_tpl(CRendererCVars::CV_r_ssdoCTOverlap, 0, 2)), bWriteMasks ? 1.0f : 0.0f, 0.0f, 0.0f), eHWSC_Pixel);
 
-		if (bHMAOEnabled)
+		if (bHMAOEnabled && !bMasksOnly)
 		{
 			const float resolutionFactor = (float)pHMAOTex->GetWidth() / (float)pSamplingTex->GetWidth();
 			pass.SetConstant(hmaoParamsName, Vec4(1.0f / (float)pHMAOTex->GetWidth(), 1.0f / (float)pHMAOTex->GetHeight(), resolutionFactor, 0), eHWSC_Pixel);
@@ -750,6 +757,12 @@ void CScreenSpaceObscuranceStage::ExecuteOccluderMethods(EMethod method, CTextur
 			m_rayMasks.radiusParams = radiusParams;
 			m_rayMasksFrameID = gRenDev->GetRenderFrameID();
 		}
+	}
+
+	if (bMasksOnly)
+	{
+		++m_temporalFrame;
+		return;
 	}
 
 	// Edge aware 4x4 box blur matching the interleaved sampling pattern.

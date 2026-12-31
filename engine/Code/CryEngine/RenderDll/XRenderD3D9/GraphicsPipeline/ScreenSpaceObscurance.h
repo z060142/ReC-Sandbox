@@ -20,6 +20,7 @@ public:
 		eMethod_CORTAO    = 1, // Circular occluder ray-traced AO, a port of its reference implementation
 		eMethod_CORTDO    = 2, // Circular occluder ray-traced DO: analytic occluder caps of SSDO, the ray mask of CORTAO resolves their overlap
 		eMethod_Reference = 3, // Brute force screen space ray marching, accumulated over frames (for measurements only)
+		eMethod_SSDOMasks = 4, // The picture of the original SSDO; CORTDO only samples the ray masks for the voxel GI (r_ssdoCTVoxelHandoff)
 	};
 
 	CScreenSpaceObscuranceStage(CGraphicsPipeline& graphicsPipeline)
@@ -33,6 +34,7 @@ public:
 		, m_passPack(&graphicsPipeline)
 		, m_passCortaoSampling(&graphicsPipeline)
 		, m_passGTSampling(&graphicsPipeline)
+		, m_passMasksSampling(&graphicsPipeline)
 		, m_passDebugView(&graphicsPipeline)
 	{
 		for (auto& pass : m_passPackMips)
@@ -51,13 +53,16 @@ public:
 
 	bool    IsColorBleeding() const { return CRendererCVars::CV_r_ssdoColorBleeding != 0; }
 	bool    IsObscuring() const     { return CRendererCVars::CV_r_ssdo != 0; }
-	EMethod GetMethod() const       { return EMethod(clamp_tpl<int>(CRendererCVars::CV_r_ssdoMethod, eMethod_SSDO, eMethod_Reference)); }
+	EMethod GetMethod() const       { return EMethod(clamp_tpl<int>(CRendererCVars::CV_r_ssdoMethod, eMethod_SSDO, eMethod_SSDOMasks)); }
+
+	// The obscurance buffer comes from the original SSDO
+	bool    IsNativeOutput() const  { const EMethod method = GetMethod(); return method == eMethod_SSDO || method == eMethod_SSDOMasks; }
 
 	// Strength of the occlusion on direct light, probe irradiance and probe specular. The occluder methods have
 	// their own for direct light and reflections, so that tuning them leaves the look of the native SSDO alone.
 	Vec3 GetAmounts() const
 	{
-		if (GetMethod() == eMethod_SSDO)
+		if (IsNativeOutput())
 			return Vec3(CRendererCVars::CV_r_ssdoAmountDirect, CRendererCVars::CV_r_ssdoAmountAmbient, CRendererCVars::CV_r_ssdoAmountReflection);
 		return Vec3(CRendererCVars::CV_r_ssdoCTAmountDirect, CRendererCVars::CV_r_ssdoAmountAmbient, CRendererCVars::CV_r_ssdoCTAmountReflection);
 	}
@@ -101,7 +106,9 @@ private:
 	bool PrepareReferenceResources(int width, int height);
 	bool PrepareTemporalResources(int width, int height);
 
-	void ExecuteOccluderMethods(EMethod method, CTexture* pTempTex);
+	// bMasksOnly: only the ray masks for the voxel GI are drawn, with a sampling pattern that changes every frame.
+	// The obscurance buffer is left alone.
+	void ExecuteOccluderMethods(EMethod method, CTexture* pTempTex, bool bMasksOnly = false);
 	void ExecuteReference(const Vec4& screenSize, const Vec4& unprojectParams, const Vec4& projectParams, const Vec4& radiusParams, float farClipPlane, const Matrix44& viewProjMatrix);
 
 private:
@@ -119,6 +126,7 @@ private:
 
 	CFullscreenPass m_passCortaoSampling;
 	CFullscreenPass m_passGTSampling;
+	CFullscreenPass m_passMasksSampling;               // CORTDO_Masks: the ray masks alone
 	std::array<CFullscreenPass, 2> m_passRefSampling;  // One per accumulation target
 	std::array<CFullscreenPass, 2> m_passRefResolve;
 	std::array<CFullscreenPass, 2> m_passTemporal;     // One per history target

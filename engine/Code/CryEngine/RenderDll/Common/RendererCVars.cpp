@@ -2369,7 +2369,9 @@ void CRendererCVars::InitCVars()
 	               "0 - SSDO\n"
 	               "1 - CORTAO: circular occluders traced with a ray mask\n"
 	               "2 - CORTDO: analytic occluders of SSDO, with the ray mask of CORTAO resolving their overlap\n"
-	               "3 - Reference: brute force ray marching accumulated over frames (measurements only, needs AA disabled)");
+	               "3 - Reference: brute force ray marching accumulated over frames (measurements only, needs AA disabled)\n"
+	               "4 - SSDO for the picture, CORTDO only samples the ray masks for the voxel GI (r_ssdoCTVoxelHandoff),\n"
+	               "    unfiltered and with rays that change every frame");
 	REGISTER_CVAR3("r_ssdoDebug", CV_r_ssdoDebug, 0, VF_NULL,
 	               "Replaces the final image with the directional occlusion buffer\n"
 	               "1 - Visibility as applied to the ambient lighting\n"
@@ -2383,7 +2385,7 @@ void CRendererCVars::InitCVars()
 	               "14 - Depth of the screen on the same scale\n"
 	               "15/16 - The layers as the sampling looks them up at the positions of the screen, has to match 14");
 	REGISTER_CVAR3("r_ssdoCTQuality", CV_r_ssdoCTQuality, 2, VF_NULL,
-	               "Samples per pixel for r_ssdoMethod 1 and 2\n"
+	               "Samples per pixel for r_ssdoMethod 1, 2 and 4\n"
 	               "0 - 8 samples\n"
 	               "1 - 12 samples\n"
 	               "2 - 16 samples\n"
@@ -2403,8 +2405,7 @@ void CRendererCVars::InitCVars()
 	REGISTER_CVAR3("r_ssdoCTTemporal", CV_r_ssdoCTTemporal, 1, VF_NULL,
 	               "Accumulates r_ssdoMethod 1 and 2 over frames the way the temporal AA of the engine does: reprojected with\n"
 	               "the camera and the velocity of moving objects, the history clipped to what the current frame allows.\n"
-	               "For the modes without jitter: with SMAA 2TX and TSAA the anti aliasing of the engine resolves the\n"
-	               "occlusion itself and this turns itself off\n"
+	               "Also runs next to SMAA 2TX and TSAA, the anti aliasing of the engine then works on its result\n"
 	               "Usage: r_ssdoCTTemporal [0/1]");
 	REGISTER_CVAR3("r_ssdoCTTemporalFrames", CV_r_ssdoCTTemporalFrames, 8, VF_NULL,
 	               "Length of the temporal accumulation in frames [1..64]. Longer is smoother, but reacts slower to moving objects");
@@ -2419,7 +2420,7 @@ void CRendererCVars::InitCVars()
 	               "than the limit allows disappears when getting closer. Values above 0.4 need r_ssdoCTWideDepth,\n"
 	               "whose near layer grows with the limit.");
 	REGISTER_CVAR3("r_ssdoCTWideDepth", CV_r_ssdoCTWideDepth, 0, VF_NULL,
-	               "Depth around the screen for r_ssdoMethod 1 and 2, so that occluders outside of the picture count as well.\n"
+	               "Depth around the screen for r_ssdoMethod 1, 2 and 4, so that occluders outside of the picture count as well.\n"
 	               "Drawn from the camera with a wider field of view, as far as the distances below. Needs a sun with shadows.\n"
 	               "0: off\n"
 	               "1: near layer, twice the extent of the screen\n"
@@ -2439,7 +2440,7 @@ void CRendererCVars::InitCVars()
 	REGISTER_CVAR3("r_ssdoRefFrames", CV_r_ssdoRefFrames, 256, VF_NULL, "Number of frames r_ssdoMethod 3 accumulates (16 rays per frame)");
 	REGISTER_CVAR3("r_ssdoCTVoxelHandoff", CV_r_ssdoCTVoxelHandoff, 0, VF_NULL,
 	               "Experimental: the diffuse rays of the voxel GI (e_svoTI_*) take their first r_ssdoCTRadius meters from the\n"
-	               "ray mask of r_ssdoMethod 2 (needs r_ssdoCTRays 32)\n"
+	               "ray mask of r_ssdoMethod 2 or 4 (needs r_ssdoCTRays 32)\n"
 	               "0 - Off: the voxel GI traces its rays from the surface on\n"
 	               "1 - Three states: a ray blocked by an occluder on screen is occluded; a ray whose first meters the depth\n"
 	               "    buffer shows to be free starts behind them; a ray into what the depth buffer can't see (off screen,\n"

@@ -98,7 +98,9 @@ renderer stage `GraphicsPipeline/LPV.{h,cpp}`. The related loose `RunTime.ext` r
 
 The ray-traced screen-space occlusion of [CTDO](https://github.com/z060142/CTDO) (branch
 `svogi-handoff`), integrated next to the stock SSDO: `r_ssdoMethod 1` is CORTAO, `r_ssdoMethod 2`
-is CORTDO, with the SVOGI hand-over (screen-space voxel carving) and the wide depth layers. Stock
+is CORTDO, with the SVOGI hand-over (screen-space voxel carving) and the wide depth layers.
+`r_ssdoMethod 4` keeps the picture of the stock SSDO and only draws the ray masks for the SVOGI
+hand-over. The accumulation over frames of methods 1 and 2 also runs next to SMAA 2TX and TSAA. Stock
 behaviour is unchanged at `r_ssdoMethod 0`. The wide depth frustums sit next to the LPV reflective
 shadow maps (`e_LPVRsm` 6, `e_WideDepth` 7). The measurement tools of that repository are under
 `engine/Tools/SSDOEval`.

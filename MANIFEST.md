@@ -1,11 +1,13 @@
 ﻿# Sync manifest
 
 Baseline : main @ a34100a9 (pristine CRYENGINE 5.7.1)
-Dev      : dev @ 4856a238
-Synced   : 2026-12-31 02:14
+Dev      : dev @ 2762f22d
+Synced   : 2027-01-01 06:48
 
 ## Commits (newest first)
 
+- 2762f22d feat: r_ssdoMethod 4, native SSDO picture with the CORTDO ray masks for the voxel GI
+- bec23c66 feat: CORTAO / CORTDO accumulate over frames next to the engine's temporal AA
 - 4856a238 feat: motion blur v2 gives back the textures it does not use
 - a64acb90 Revert "feat: r_MotionBlurSharpFrame keeps a moving object solid in a long shutter time"
 - 9adf32de feat: r_MotionBlurSharpFrame keeps a moving object solid in a long shutter time
