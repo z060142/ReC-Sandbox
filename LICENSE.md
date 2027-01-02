@@ -15,6 +15,11 @@ CRYENGINE engine itself is distributed here, and nothing in this repository gran
 CRYENGINE beyond what your own agreement with Crytek grants you. If you do not have a CRYENGINE
 license, obtain one from Crytek before using this material.
 
+The CryMMD plugin (`engine/Code/CryPlugins/CryMMD/`) also contains a few files derived from CRYENGINE
+source: `Core/Tangents.cpp`, `Core/MmdCore/CgfFormat.h` and `Module/resource.h`. They fall under this
+section, not under the MIT License, as listed in section 1 of the
+[CryMMD Tool license](https://github.com/z060142/CryMMDTool/blob/main/LICENSE.md).
+
 ## 2. Original work of the ReC Sandbox project (MIT)
 
 Everything else - the `CinematicCamera` and `CryPhoneTracker` plugins under
