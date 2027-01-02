@@ -166,6 +166,8 @@ background.
 
 ### MikuMikuDance characters (CryMMD)
 
+[![CryMMD demo video](https://img.youtube.com/vi/dyHdV7Yq_7s/maxresdefault.jpg)](https://www.youtube.com/watch?v=dyHdV7Yq_7s)
+
 PMX / PMD models, VMD dances, VPD poses, camera and light motions and music are imported in the
 Sandbox without the Resource Compiler and play in the edit viewport, in game mode and in the
 launcher. Hair, skirts and capes move on the engine's own simulators. Two shaders (MmdFlat, the
