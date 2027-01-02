@@ -44,6 +44,11 @@ Plus the outline parameters below.
 To see which shade colour the rule gives for a base colour, open [shade-colour-viewer.html](shade-colour-viewer.html)
 in a browser.
 
+How the rule was made: base / shade colour pairs were measured on hand-painted illustrations and converted to OKLab.
+The change from base to shade in lightness, chroma and hue was fitted as a function of the base colour's lightness and
+chroma, which gives the rule's coefficients. Stat Depth, Stat Saturation and Stat Hue move the shade within the measured
+spread of the pairs around the rule (10th - 90th percentile).
+
 Several parameters have a console variable that overrides it for every material (listed in the last column;
 the default of each console variable means "use the material value").
 

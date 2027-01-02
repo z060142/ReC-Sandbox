@@ -1,3 +1,5 @@
+// Derived from CRYENGINE 5.7.1 source (Cry3DEngine/MeshCompiler/MeshCompiler.cpp, Crytek). This file is covered by
+// the CRYENGINE licence, not by the MIT License of the rest of CryMMD.
 // Adapter between MmdCore and the engine's own tangent-space code
 // (Code/CryEngine/Cry3DEngine/MeshCompiler/TangentSpaceCalculation.cpp, compiled in place).
 // The packing and the fix-up of degenerate frames reproduce CMeshCompiler::Compile

@@ -1,8 +1,8 @@
 // CryMMD runtime plugin - measurement probe for VCloth 2.
 //
 // The engine offers no public interface that returns the simulated particles of a CA_VCLOTH attachment
-// (IAttachmentSkin::GetRandomPoints skins the render mesh with the bone skinning data, not the cloth;
-// §1.6). The self-test reads them through the engine's own class
+// (IAttachmentSkin::GetRandomPoints skins the render mesh with the bone skinning data, not the cloth).
+// The self-test reads them through the engine's own class
 // definitions (CryAnimation/AttachmentVCloth.h, compiled with the same settings as CryAnimation in this solution).
 // Measurement only: nothing is written, the cloth is not changed, no production path depends on it.
 #pragma once

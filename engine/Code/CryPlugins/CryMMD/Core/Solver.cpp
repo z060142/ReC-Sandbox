@@ -1,6 +1,5 @@
-// MMD skeleton update. The structure of UpdatePass, UpdateAppend, SolveIk, SolveIkCore, SolvePlane and
-// DecomposeEulerNearest follows saba (benikabocha/saba, MIT; PMXModel.cpp, MMDNode.cpp,
-// MMDIkSolver.cpp) closely - see NOTICE. Written for this project, in MMD space and double precision.
+// MMD skeleton update and CCD IK, ported from saba (benikabocha/saba: PMXModel.cpp, MMDNode.cpp, MMDIkSolver.cpp).
+// Portions Copyright (c) 2016-2017 benikabocha (saba, MIT License), see NOTICE. MMD space, double precision.
 #include "MmdCore/Solver.h"
 
 #include <algorithm>

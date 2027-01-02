@@ -1,8 +1,8 @@
 // MmdCore - MMD skeleton update (append / IK / transform order), evaluated one frame at a time.
+// Portions Copyright (c) 2016-2017 benikabocha (saba, MIT License), see NOTICE.
 //
 // The update reproduces MMD as implemented by saba (benikabocha/saba, MIT: PMXModel::UpdateNodeAnimation,
 // PMXNode, MMDNode, MMDIkSolver); see NOTICE. Deliberate differences:
-// and its clarifications):
 //   - everything runs natively in MMD space (saba mirrors z first; the maths is mirror-equivariant, and
 //     IK link limits are used as stored in the PMX);
 //   - append translation takes the source's animation translation (+ bone-morph offset) times ratio

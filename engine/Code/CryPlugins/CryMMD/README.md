@@ -127,6 +127,6 @@ The MMD Tool pane's status line shows which converter was found, or every place 
 
 ## Third-party
 
-The MMD skeleton solver follows the structure of saba (MIT License); `stb_image.h` (MIT / public domain)
-decodes textures; the BC7 encoder is squish-ccr (MIT License), compiled in place from `Code/SDKs`. Notices
-and license texts are in [NOTICE](NOTICE).
+The MMD skeleton update and CCD IK are ported from saba (MIT License); `stb_image.h` (MIT / public domain)
+decodes textures; the BC7 encoder is squish-ccr (MIT License) and the tangent frames use MikkTSpace (zlib License),
+both compiled in place from `Code/SDKs`. Notices and license texts are in [NOTICE](NOTICE).

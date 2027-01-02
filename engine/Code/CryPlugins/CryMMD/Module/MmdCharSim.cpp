@@ -57,7 +57,8 @@ QuatT LerpPose(const QuatT& a, const QuatT& b, float f)
 Quat CeToMmd(const Quat& q) { return Quat(q.w, Vec3(q.v.x, -q.v.z, q.v.y)); }
 Quat MmdToCe(const Quat& q) { return Quat(q.w, Vec3(q.v.x, q.v.z, -q.v.y)); }
 
-//! Bullet's matrixToEulerXYZ (btGeneric6DofConstraint): m = Rx(x) * Ry(y) * Rz(z).
+//! Euler angles in the same convention as Bullet's matrixToEulerXYZ (btGeneric6DofConstraint): m = Rx(x) * Ry(y) * Rz(z);
+//! the standard extraction, written here - not Bullet code.
 Vec3 EulerXYZ(const Quat& q)
 {
 	const Matrix33 m(q);
@@ -1116,8 +1117,9 @@ void CMmdCharSim::BuildStabilizer(ICharacterInstance* pChar)
 
 Vec3 CMmdCharSim::ClampLimit(const SSegLimit& L, const Quat& dA, const Vec3& p, const Vec3& c, bool& clamped) const
 {
-	// Bullet (MMD): angles = matrixToEulerXYZ(frameA^-1 * frameB) with both frames attached at bind; for a
-	// rope segment B = swing * A, so the angles are those of the swing expressed in the current joint frame.
+	// MMD's joint limits: angles = EulerXYZ(frameA^-1 * frameB), same Euler convention as Bullet's matrixToEulerXYZ
+	// (not Bullet code), with both frames attached at bind; for a rope segment B = swing * A, so the angles are those
+	// of the swing expressed in the current joint frame.
 	const Quat fr = CeToMmd(dA) * L.frame;
 	Quat rel = !fr * CeToMmd(Quat::CreateRotationV0V1(p, c)) * fr;
 	if (L.aIsChild)

@@ -120,8 +120,9 @@ std::u32string Normalize(const std::u32string& in)
 	return out;
 }
 
-// Own tables (written for this project; the vocabulary follows common MMD usage). Keys are normalised with NormalizeMmdName
-// before lookup. A leading 左/右 is stripped first and becomes a trailing _L/_R.
+// Name tables. The vocabulary follows common MMD usage (the English name fields of MMD models), with Blender
+// mmd_tools consulted as a reference for the bone words; the tables were compiled and arranged for this project.
+// Keys are normalised with NormalizeMmdName before lookup. A leading 左/右 is stripped first and becomes a trailing _L/_R.
 //
 // 1) Whole-name dictionary (side prefix already removed).
 const std::pair<const char*, const char*> kWholeNames[] = {
@@ -151,40 +152,48 @@ const std::pair<const char*, const char*> kWholeNames[] = {
 	{ "ω", "Omega" }, { "▲", "MouthTriangle" }, { "∧", "MouthCaret" }, { "ん", "N" },
 };
 
-// 2) Word-level fallback: longest match wins at every position. Values must be ASCII.
+// 2) Word-level fallback: longest match wins at every position. Values must be ASCII. Keys are unique, so the order
+//    below (grouped by body part, then sorted by value) does not change any result.
 const std::pair<const char*, const char*> kTokens[] = {
-	// bones / body parts
-	{ "全ての親", "ParentNode" }, { "操作中心", "ControlNode" }, { "センター", "Center" }, { "グルーブ", "Groove" },
-	{ "上半身", "UpperBody" }, { "下半身", "LowerBody" }, { "腰", "Waist" }, { "首", "Neck" }, { "頭", "Head" },
-	{ "両目", "Eyes" }, { "肩", "Shoulder" }, { "腕", "Arm" }, { "ひじ", "Elbow" }, { "肘", "Elbow" }, { "手首", "Wrist" },
-	{ "手", "Hand" }, { "親指", "Thumb" }, { "人指", "IndexFinger" }, { "人差指", "IndexFinger" }, { "中指", "MiddleFinger" },
-	{ "薬指", "RingFinger" }, { "小指", "LittleFinger" }, { "足首", "Ankle" }, { "つま", "Toe" }, { "ひざ", "Knee" },
-	{ "膝", "Knee" }, { "足", "Leg" }, { "ダミー", "Dummy" }, { "胸", "Breast" }, { "乳", "Breast" }, { "髪", "Hair" },
-	{ "前髪", "Bangs" }, { "後髪", "BackHair" }, { "横髪", "SideHair" }, { "もみあげ", "Sideburn" }, { "アホ毛", "Ahoge" },
-	{ "スカート", "Skirt" }, { "ネクタイ", "Necktie" }, { "リボン", "Ribbon" }, { "帽子", "Hat" }, { "尻", "Hip" },
-	{ "舌", "Tongue" }, { "顎", "Jaw" }, { "あご", "Jaw" }, { "捩", "Twist" }, { "先", "Tip" }, { "戻", "Return" },
-	{ "親", "Parent" }, { "根", "Root" }, { "袖", "Sleeve" }, { "裾", "Hem" }, { "調整", "Adjust" }, { "補助", "Aux" },
-	{ "左", "Left" }, { "右", "Right" }, { "上", "Up" }, { "下", "Down" }, { "前", "Front" }, { "後", "Back" },
-	{ "横", "Side" }, { "中", "Mid" }, { "外", "Outer" }, { "内", "Inner" }, { "大", "Big" }, { "小", "Small" },
-	// eyes / brows
-	{ "まばたき", "Blink" }, { "笑い", "Smile" }, { "ウィンク", "Wink" }, { "ウインク", "Wink" }, { "はぅ", "Hau" },
-	{ "なごみ", "Calm" }, { "びっくり", "Surprised" }, { "じと目", "Jitome" }, { "ジト目", "JitoEye" },
-	{ "キリッ", "Kiri" }, { "ハイライト", "Highlight" }, { "拡大", "Enlarge" }, { "瞳", "Pupil" },
-	{ "目尻", "EyeOuterCorner" }, { "目頭", "EyeInnerCorner" }, { "上げ", "Raise" }, { "下げ", "Lower" },
-	{ "まつ毛", "Lashes" }, { "まつげ", "Lashes" }, { "ぐるぐる", "Swirl" }, { "絶望", "Despair" }, { "ハート", "Heart" },
-	{ "きらきら", "Sparkle" }, { "潰し", "Squash" }, { "丸", "Round" }, { "白目", "WhiteEye" }, { "カメラ", "Camera" },
-	{ "目線", "Gaze" }, { "目", "Eye" }, { "眉", "Brow" }, { "まゆ", "Brow" }, { "怒り", "Angry" }, { "真面目", "Serious" },
-	{ "困る", "Troubled" }, { "にこり", "Cheerful" }, { "寄せ", "Gather" }, { "ムカッ", "AngerMark" }, { "汗", "Sweat" },
-	// mouth
-	{ "あ", "A" }, { "い", "I" }, { "う", "U" }, { "え", "E" }, { "お", "O" }, { "ん", "N" }, { "▲", "Triangle" },
-	{ "∧", "Caret" }, { "ω", "Omega" }, { "がたがた", "Chatter" }, { "むふふ", "Mufufu" }, { "ぺろっ", "TongueOut" },
-	{ "てへぺろ", "Tehepero" }, { "口角", "MouthCorner" }, { "伸ばし", "Stretch" }, { "にひひ", "Nihihi" },
-	{ "ムッ", "Pout" }, { "叫ぶ", "Shout" }, { "大笑い", "Laugh" }, { "くいしばる", "Clench" }, { "結ぶ", "Purse" },
-	{ "口", "Mouth" }, { "歯", "Teeth" }, { "消し", "Off" }, { "消", "Off" }, { "青ざめ", "Pale" }, { "涙", "Tears" },
-	{ "照れ", "Blush" }, { "赤面", "Blush" }, { "頬", "Cheek" }, { "表情", "Expression" },
+	// body trunk
+	{ "乳", "Breast" }, { "胸", "Breast" }, { "センター", "Center" }, { "グルーブ", "Groove" }, { "頭", "Head" }, { "尻", "Hip" },
+	{ "下半身", "LowerBody" }, { "首", "Neck" }, { "上半身", "UpperBody" }, { "腰", "Waist" },
+	// arm
+	{ "腕", "Arm" }, { "ひじ", "Elbow" }, { "肘", "Elbow" }, { "肩", "Shoulder" }, { "手首", "Wrist" },
+	// hand / fingers
+	{ "手", "Hand" }, { "人差指", "IndexFinger" }, { "人指", "IndexFinger" }, { "小指", "LittleFinger" },
+	{ "中指", "MiddleFinger" }, { "薬指", "RingFinger" }, { "親指", "Thumb" },
+	// leg / foot
+	{ "足首", "Ankle" }, { "ひざ", "Knee" }, { "膝", "Knee" }, { "足", "Leg" }, { "つま", "Toe" },
+	// hair / clothes / accessories
+	{ "アホ毛", "Ahoge" }, { "後髪", "BackHair" }, { "前髪", "Bangs" }, { "髪", "Hair" }, { "帽子", "Hat" }, { "裾", "Hem" },
+	{ "ネクタイ", "Necktie" }, { "リボン", "Ribbon" }, { "もみあげ", "Sideburn" }, { "横髪", "SideHair" }, { "スカート", "Skirt" },
+	{ "袖", "Sleeve" },
+	// control / IK helpers and bone parts
+	{ "調整", "Adjust" }, { "補助", "Aux" }, { "操作中心", "ControlNode" }, { "ダミー", "Dummy" }, { "親", "Parent" },
+	{ "全ての親", "ParentNode" }, { "戻", "Return" }, { "根", "Root" }, { "先", "Tip" }, { "捩", "Twist" },
+	// directions / sizes
+	{ "後", "Back" }, { "大", "Big" }, { "下", "Down" }, { "前", "Front" }, { "内", "Inner" }, { "左", "Left" }, { "中", "Mid" },
+	{ "外", "Outer" }, { "右", "Right" }, { "横", "Side" }, { "小", "Small" }, { "上", "Up" },
+	// face: eyes / brows
+	{ "ムカッ", "AngerMark" }, { "怒り", "Angry" }, { "まばたき", "Blink" }, { "まゆ", "Brow" }, { "眉", "Brow" },
+	{ "なごみ", "Calm" }, { "カメラ", "Camera" }, { "にこり", "Cheerful" }, { "絶望", "Despair" }, { "拡大", "Enlarge" },
+	{ "目", "Eye" }, { "目頭", "EyeInnerCorner" }, { "目尻", "EyeOuterCorner" }, { "両目", "Eyes" }, { "寄せ", "Gather" },
+	{ "目線", "Gaze" }, { "はぅ", "Hau" }, { "ハート", "Heart" }, { "ハイライト", "Highlight" }, { "ジト目", "JitoEye" },
+	{ "じと目", "Jitome" }, { "キリッ", "Kiri" }, { "まつげ", "Lashes" }, { "まつ毛", "Lashes" }, { "下げ", "Lower" }, { "瞳", "Pupil" },
+	{ "上げ", "Raise" }, { "丸", "Round" }, { "真面目", "Serious" }, { "笑い", "Smile" }, { "きらきら", "Sparkle" },
+	{ "潰し", "Squash" }, { "びっくり", "Surprised" }, { "汗", "Sweat" }, { "ぐるぐる", "Swirl" }, { "困る", "Troubled" },
+	{ "白目", "WhiteEye" }, { "ウィンク", "Wink" }, { "ウインク", "Wink" },
+	// face: mouth / cheeks / expression
+	{ "あ", "A" }, { "照れ", "Blush" }, { "赤面", "Blush" }, { "∧", "Caret" }, { "がたがた", "Chatter" }, { "頬", "Cheek" },
+	{ "くいしばる", "Clench" }, { "え", "E" }, { "表情", "Expression" }, { "い", "I" }, { "あご", "Jaw" }, { "顎", "Jaw" },
+	{ "大笑い", "Laugh" }, { "口", "Mouth" }, { "口角", "MouthCorner" }, { "むふふ", "Mufufu" }, { "ん", "N" },
+	{ "にひひ", "Nihihi" }, { "お", "O" }, { "消", "Off" }, { "消し", "Off" }, { "ω", "Omega" }, { "青ざめ", "Pale" },
+	{ "ムッ", "Pout" }, { "結ぶ", "Purse" }, { "叫ぶ", "Shout" }, { "伸ばし", "Stretch" }, { "涙", "Tears" }, { "歯", "Teeth" },
+	{ "てへぺろ", "Tehepero" }, { "舌", "Tongue" }, { "ぺろっ", "TongueOut" }, { "▲", "Triangle" }, { "う", "U" },
 	// materials
-	{ "新規材質", "NewMaterial" }, { "材質", "Material" }, { "肌", "Skin" }, { "顔", "Face" }, { "服", "Clothes" },
-	{ "影", "Shadow" }, { "体", "Body" }, { "靴", "Shoes" }, { "金属", "Metal" }, { "布", "Cloth" },
+	{ "体", "Body" }, { "布", "Cloth" }, { "服", "Clothes" }, { "顔", "Face" }, { "材質", "Material" }, { "金属", "Metal" },
+	{ "新規材質", "NewMaterial" }, { "影", "Shadow" }, { "靴", "Shoes" }, { "肌", "Skin" },
 };
 
 struct TokenTable

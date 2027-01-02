@@ -1,3 +1,5 @@
+// Copyright 2007-2021 Crytek GmbH / Crytek Group. All rights reserved.
+
 // Next default values for new objects
 //
 #ifdef APSTUDIO_INVOKED

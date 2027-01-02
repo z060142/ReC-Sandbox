@@ -1,3 +1,5 @@
+// Derived from CRYENGINE 5.7.1 source (CryCommon/Cry3DEngine/CGF/CryHeaders.h, Crytek). This file is covered by
+// the CRYENGINE licence, not by the MIT License of the rest of CryMMD.
 // MmdCore - compiled CRYENGINE 5.7 chunk-file structures (.chr / .skin), byte-exact.
 //
 // Layouts follow Code/CryEngine/CryCommon/Cry3DEngine/CGF/CryHeaders.h and

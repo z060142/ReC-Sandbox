@@ -1,11 +1,12 @@
 ﻿# Sync manifest
 
 Baseline : main @ a34100a9 (pristine CRYENGINE 5.7.1)
-Dev      : dev @ d9fdda3b
-Synced   : 2027-01-02 13:18
+Dev      : dev @ 3edf19d6
+Synced   : 2027-01-02 17:49
 
 ## Commits (newest first)
 
+- 3edf19d6 docs: CryMMD provenance notes and licence headers
 - 7cdb44ea feat: CryMMD - MikuMikuDance import and playback
 - 2762f22d feat: r_ssdoMethod 4, native SSDO picture with the CORTDO ray masks for the voxel GI
 - bec23c66 feat: CORTAO / CORTDO accumulate over frames next to the engine's temporal AA
