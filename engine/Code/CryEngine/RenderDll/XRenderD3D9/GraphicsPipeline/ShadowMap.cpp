@@ -172,8 +172,10 @@ void CShadowMapStage::Init()
 			}
 
 			// preallocate typically used passes (NOTE: at least one pass is needed for PSO compilation)
+			// Directional: 8 for the cascades / wide depth + one per per-object frustum (the mask takes up to 63). Growing the
+			// group later reallocates the pass vector, which crashed ClearShadowMaps with ten per-object frustums.
 			// *INDENT-OFF*
-			m_ShadowMapPasses[ePass_DirectionalLight      ].Init(this,  8, pDummyDL,           nullptr,            nullptr);
+			m_ShadowMapPasses[ePass_DirectionalLight      ].Init(this,  8 + 64, pDummyDL,      nullptr,            nullptr);
 			m_ShadowMapPasses[ePass_DirectionalLightCached].Init(this,  8, pDummyDLC,          nullptr,            nullptr);
 			m_ShadowMapPasses[ePass_LocalLight            ].Init(this, 16, pDummyLL,           nullptr,            nullptr);
 			m_ShadowMapPasses[ePass_DirectionalLightRSM   ].Init(this,  3, pDummyRsmDepth,     m_pRsmColorTex,     m_pRsmNormalTex);
@@ -755,7 +757,9 @@ void CShadowMapStage::PreparePassIDForFrustum(const SShadowFrustumToRender& frus
 				}
 				else
 				{
-					cry_sprintf(profileLabel, "SUN PER OBJECT");
+					// One depth target per per-object frustum (the target is found by this label); stock used one shared
+					// label, so with several per-object casters every mask sampled the map drawn last.
+					cry_sprintf(profileLabel, "SUN PER OBJECT %d", (int)frustum.nPerObjectIndex);
 				}
 			}
 			break;
@@ -802,7 +806,8 @@ bool CShadowMapStage::PrepareOutputsForPass(const SShadowFrustumToRender& frustu
 			pDepthTarget = CTexture::GetOrCreateTextureObjectPtr(pName, frustum.nTextureWidth, frustum.nTextureHeight, 1, frustum.m_eReqTT, FT_USAGE_TEMPORARY | FT_NOMIPS | FT_STATE_CLAMP, frustum.m_eReqTF);
 
 			// The resolution of the wide depth follows a cvar, the object found by its name may still have the old one
-			if (frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth)
+			// (per-object maps: the size comes with each AddPerObjectShadow entry and the index can change owner)
+			if (frustum.m_eFrustumType == ShadowMapFrustum::e_WideDepth || frustum.m_eFrustumType == ShadowMapFrustum::e_PerObject)
 				pDepthTarget->Invalidate(frustum.nTextureWidth, frustum.nTextureHeight, frustum.m_eReqTF);
 
 			// Check if the embedded device-resource exist, and only create a new one when this is the first request

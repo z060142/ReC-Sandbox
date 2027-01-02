@@ -1,0 +1,576 @@
+// MmdFlat - "texture colour" shading for MMD models (CryMMD).
+//
+// What it does
+// - The goal is the texture's own colour on screen: an unshadowed pixel, after exposure, the film
+//   curve, saturation and colour balance of the stock tone mapper, should show the texel's sRGB value.
+//   The shader therefore writes an HDR value that is the INVERSE of that display chain applied to the
+//   texel (route A). Everything that acts on HDR scene colour afterwards (fog and volumetric fog in
+//   this shader, depth of field, motion blur, TAA in the pipeline) acts on it like on any surface.
+//   Exposure Source 0 (default): the live exposure and tone-map constants, which the renderer binds
+//   to forward passes (ForwardShading.cfi cbToneMap + Fwd_AdaptedLum, SceneForward.cpp
+//   FillToneMapParams). Exposure Source 1: Manual Exposure and the ToD copies of this material (the
+//   route; the old Custom-slot binding of $HDRAdaptedLuminanceCur_0 is gone - it crashed on reload).
+// - No N.L, no specular, no SSAO/SSDO, no environment or local light by default.
+// - Sun shadows of OTHER objects: the sun cascades are sampled directly (the object is drawn in the
+//   transparent list, the only forward list that has the cascades bound). No self shadow: the MMD
+//   Model component gives the character its own per-object sun shadow map (mmd_PerObjectShadow 1,
+//   default), which takes it out of the cascades - so what is sampled here holds everything but the
+//   character. Other characters with their own map are read from their maps (
+//   Fwd_SamplePerObjectShadows skips the map of this draw's own render node; r_ShadowsPerObjectForward).
+//   SelfShadowSkip (default 0) is the old fallback: a receiver offset toward the sun for
+//   characters that stay in the cascades. Shadowed = texture colour x shadow tint.
+// - It casts shadows normally (stock shadow-gen pass, alpha tested) and writes depth, normals and
+//   velocity in the stock G-buffer pass (ForceZpass), so the shadow mask, SSAO on the ground, depth of
+//   field, motion blur and fog see it.
+// - %MMD_AFTER_TONEMAP (route B): meant to draw after the tone mapper instead (exact colour, no DOF /
+//   motion blur / bloom on it). NOT WORKING: the item is never drawn in the after-HDR list
+//   (a magenta debug output never appeared); what shows is its G-buffer copy, deferred-lit.
+// - %MMD_SCENE_LIGHT: compiles a flat scene-lit path (sun colour x visibility, probes, local lights,
+//   all without N.L) that SceneLightInfluence blends towards (0 = texture colour, 1 = scene lit).
+// - Edge lines, two modes chosen per entity by the MMD Model component (Rendering: Outline = Off / Inside / Outside),
+//   drawn only where the material's Outline Edge is 1:
+//   Inside (MmdOutline.cfi, after OutlineLens.cfx by Sherefox): drawn on the own pixels of the
+//   character from the scene linear depth its G-buffer pass wrote. Blended into the display-referred colour before fog,
+//   so fog, depth of field, motion blur and TAA treat the line as part of the surface.
+//   Outside (%MMD_HULL below): the MMD inverted hull, a second draw of the skin outside the silhouette.
+
+#include "Common.cfi"
+#include "ShadowCommon.cfi"
+
+float Script : STANDARDSGLOBAL
+<
+	string Script =
+		"Public;"
+		"SupportsAttrInstancing;"
+	#if !%MMD_HULL
+		"ForceZpass;"
+	#endif
+	#if %MMD_AFTER_TONEMAP && !%MMD_HULL
+		"AfterHDRPostProcess;"
+	#else
+		"ForceTransPass;"
+	#endif
+		"ShaderDrawType = Light;"
+		"ShaderType = General;"
+>;
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct CustomForwardShadingAttribs
+{
+};
+
+#include "ShadeLib.cfi"
+#include "VertexLib.cfi"
+#include "MmdOutline.cfi"
+
+//////////////////////////////// Textures ////////////////
+
+//////////////////////////////// Tweakables ////////////////
+
+float SceneLightInfluence
+<
+	register = REG_PM_PARAM_0.x;
+	string UIName = "Scene Light Influence";
+	string UIHelp = "0 = texture colour on screen; 1 = flat scene lighting (needs Scene light blend)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.0;
+
+float ShadowStrength
+<
+	register = REG_PM_PARAM_0.y;
+	string UIName = "Shadow Strength";
+	string UIHelp = "How far a shadowed pixel goes from the texture colour to texture colour x Shadow Tint";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+float SelfShadowSkip
+<
+	register = REG_PM_PARAM_0.z;
+	string UIName = "Self Shadow Skip";
+	string UIHelp = "Fallback receiver offset toward the sun in metres, for characters that stay in the sun cascades (mmd_PerObjectShadow 0): occluders closer than this along the sun ray are ignored. 0 (default) = all cascade shadows; with the character's own shadow map it is not in them";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 4.0; float UIStep = 0.05;
+> = 0.0;
+
+float ExposureSource
+<
+	register = REG_PM_PARAM_0.w;
+	string UIName = "Exposure Source";
+	string UIHelp = "0 = the engine's live exposure and tone-map settings (default); 1 = Manual Exposure and the ToD copies below";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 1.0;
+> = 0.0;
+
+float4 ShadowTint
+<
+	register = REG_PM_PARAM_1;
+	string UIName = "Shadow Tint";
+	string UIHelp = "Display-referred multiplier of the texture colour in full shadow";
+	string UIWidget = "color";
+> = {0.55, 0.55, 0.65, 1.0};
+
+float ManualExposure
+<
+	register = REG_PM_PARAM_2.x;
+	string UIName = "Manual Exposure";
+	string UIHelp = "Exposure multiplier the tone mapper applies (Exposure Source 1)";
+	string UIWidget = "slider";
+	float UIMin = 0.01; float UIMax = 20.0; float UIStep = 0.01;
+> = 2.8;
+
+float BloomCompensation
+<
+	register = REG_PM_PARAM_2.y;
+	string UIName = "Bloom Compensation";
+	string UIHelp = "Tone mapper bloom blend (ToD bloom amount x 0.3 / 8) to divide out of the own colour (Exposure Source 1)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 0.5; float UIStep = 0.001;
+> = 0.00375;
+
+float FilmShoulder
+<
+	register = REG_PM_PARAM_3.x;
+	string UIName = "ToD Film Shoulder";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 10.0; float UIStep = 0.01;
+> = 2.0;
+
+float FilmMidtones
+<
+	register = REG_PM_PARAM_3.y;
+	string UIName = "ToD Film Midtones";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 10.0; float UIStep = 0.01;
+> = 1.0;
+
+float FilmToe
+<
+	register = REG_PM_PARAM_3.z;
+	string UIName = "ToD Film Toe";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 10.0; float UIStep = 0.01;
+> = 1.0;
+
+float FilmWhitePoint
+<
+	register = REG_PM_PARAM_3.w;
+	string UIName = "ToD Film White Point";
+	string UIWidget = "slider";
+	float UIMin = 0.1; float UIMax = 10.0; float UIStep = 0.01;
+> = 4.0;
+
+float4 HdrColorBalance
+<
+	register = REG_PM_PARAM_4;
+	string UIName = "ToD Color Balance";
+	string UIWidget = "color";
+> = {0.921582, 0.938686, 0.799103, 1.0};
+
+float HdrSaturation
+<
+	register = REG_PM_PARAM_5.x;
+	string UIName = "ToD Saturation";
+	string UIWidget = "slider";
+	float UIMin = 0.01; float UIMax = 2.0; float UIStep = 0.01;
+> = 1.0;
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Lighting callbacks for the optional scene-light path: no N.L, no specular.
+
+void Callback_ShadingDirect(in ForwardShadingAttribs attribs, in ForwardLightParams light, out float3 diffuseAcc, out float3 specularAcc)
+{
+	diffuseAcc = light.illuminance * SCENE_BRDF_NORM_FACTOR;
+	specularAcc = 0;
+}
+
+#include "ForwardShading.cfi"
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// The stock display chain of HDRPostProcess.cfx FilmMapping() (non-scene-referred branch) and its
+// inverse. Kept term for term so a change there is easy to mirror.
+
+// The display chain's parameters: live from the renderer (Exposure Source 0) or the material's copies (1).
+struct MmdToneMap
+{
+	float  exposure;
+	float4 film;        // shoulder, midtones, toe, white point (HDRFilmCurve)
+	float3 balance;     // HDRColorBalance.rgb
+	float  saturation;  // HDRColorBalance.a
+	float3 bloom;       // saturate(HDRBloomColor): blend weight toward the bloom texture
+};
+
+float3 MmdHable(float3 x, float4 film)
+{
+	const float A = 0.22 * film.x, B = 0.3 * film.y, C = 0.1, D = 0.2, E = 0.01 * film.z, F = 0.3;
+	return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+}
+
+float3 MmdHableInverse(float3 y, float4 film)
+{
+	// Solve y = f(x) for x >= 0: A(1-y')x^2 + B(C-y')x + D(E-y'F) = 0 with y' = y + E/F.
+	const float A = 0.22 * film.x, B = 0.3 * film.y, C = 0.1, D = 0.2, E = 0.01 * film.z, F = 0.3;
+	const float3 yp = min(max(y, 0) + E / F, 0.9999);
+	const float3 a = A * (1 - yp);
+	const float3 b = B * (C - yp);
+	const float3 c = D * (E - yp * F);
+	return max((-b + sqrt(max(b * b - 4 * a * c, 0))) / (2 * a), 0);
+}
+
+#define LIGHT_UNIT_SCALE_MMD 10000.0f
+
+// Exposure as HDRPostProcess.cfx FilmMapping computes it: ComputeExposure() (EV, r_HDREyeAdaptationMode 1) or the
+// Krawczyk scene key (SAMPLE4, mode 2). window = HDREyeAdaptation (EV min, EV max, EV compensation | -, min, max exposure).
+float MmdExposureFromLum(float2 vAdaptedLum, bool bKrawczyk, float4 window)
+{
+	if (bKrawczyk)
+	{
+		const float fSceneKey = 1.03 - 2.0 / (2.0 + log2(vAdaptedLum.x + 1.0));
+		return clamp(fSceneKey / max(vAdaptedLum.x, 1e-6), window.y, window.z);
+	}
+
+	float EV100 = log2(max(vAdaptedLum.y, 1e-9) * LIGHT_UNIT_SCALE_MMD * 100.0 / 330.0);
+	EV100 -= ((clamp(log10(vAdaptedLum.y * LIGHT_UNIT_SCALE_MMD + 1), 0.1, 5.2) - 3.0) / 2.0) * window.z;
+	EV100 = clamp(EV100, window.x, window.y);
+	return (LIGHT_UNIT_SCALE_MMD / 1.2f) * rcp(exp2(EV100));
+}
+
+MmdToneMap MmdGetToneMap()
+{
+	MmdToneMap t;
+	[branch] if (ExposureSource < 0.5)
+	{
+		// live: the constants HDRFinalPass gets this frame, the adapted luminance it reads (previous frame's adaptation)
+		t.film       = cbToneMap.FilmCurve;
+		t.balance    = cbToneMap.ColorBalance.rgb;
+		t.saturation = cbToneMap.ColorBalance.a;
+		t.bloom      = saturate(cbToneMap.BloomColor.rgb);
+		t.exposure   = 1;
+		if (cbToneMap.Mode.z > 0.5)
+			t.exposure = MmdExposureFromLum(Fwd_AdaptedLum.Load(int3(0, 0, 0)).xy, cbToneMap.Mode.x > 1.5, cbToneMap.EyeAdaptation);
+	}
+	else
+	{
+		t.film       = float4(FilmShoulder, FilmMidtones, FilmToe, FilmWhitePoint);
+		t.balance    = HdrColorBalance.rgb;
+		t.saturation = HdrSaturation;
+		t.bloom      = BloomCompensation.xxx;
+		t.exposure   = ManualExposure;
+	}
+	t.exposure = max(t.exposure, 1e-4);
+	return t;
+}
+
+// Display-linear target (0..1) -> HDR scene value that the tone mapper turns back into it.
+float3 MmdDisplayToScene(float3 target, MmdToneMap t)
+{
+	const float3 hW = MmdHable(t.film.www, t.film);
+	const float3 graded = MmdHableInverse(saturate(target) * hW, t.film);          // = exposure * balance * sat(c)
+	const float3 balanced = graded / (t.exposure * max(t.balance, 1e-3));          // = sat(c)
+	const float lum = GetWorkingLuminance(balanced);                                // saturation keeps luminance
+	const float3 scene = lum + (balanced - lum) / max(t.saturation, 1e-3);
+	return max(scene, 0) / max(1 - t.bloom, 0.5);
+}
+
+// HDR scene value -> display-encoded (sRGB) value, as FilmMapping does it (route B only).
+float3 MmdSceneToDisplay(float3 scene, MmdToneMap t)
+{
+	float3 c = t.exposure * scene;
+	const float lum = GetWorkingLuminance(c);
+	c = lum + t.saturation * (c - lum);
+	c *= t.balance;
+	c = saturate(MmdHable(max(c, 0), t.film) / MmdHable(t.film.www, t.film));
+	return (c < 0.0031308) ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+vert2FragGeneral MmdFlatVS(app2vertGeneral IN)
+{
+	vert2FragGeneral OUT = (vert2FragGeneral)0;
+	streamPos vertPassPos = (streamPos)0;
+	vs_shared_output(IN, OUT, vertPassPos, false);
+	return OUT;
+}
+
+pixout MmdFlatPS(vert2FragGeneral IN)
+{
+	pixout OUT = (pixout)0;
+
+	const half4 texel = GetDiffuseTex(diffuseTex, IN.baseTC.xy);   // linear (sRGB lookup)
+	float alpha = texel.a * MatDifColor.w;
+
+#if %_RT_ALPHATEST
+	// The depth this pass tests against comes from the G-buffer pass of the same object; a cut-out
+	// texel has the depth of whatever is behind it, so it must be discarded here as well.
+	clip(texel.a - Get_MaterialAlphaTest());
+#endif
+
+	const float3 worldPos = IN.vView.xyz + GetWorldViewPos();
+	const float2 screenUV = IN.screenProj.xy / IN.screenProj.w;
+
+	// Sun visibility from the cascades. With the character's own per-object shadow map it is not in
+	// them, so this is the shadow of everything else. SelfShadowSkip (fallback, default 0) pushes the
+	// receiver toward the sun - a light-space depth bias that skips occluders closer than that.
+	float sunVisibility = 1;
+#if !%_RT_SECONDARY_VIEW
+	sunVisibility = 1 - Fwd_SampleSunShadowMaps(worldPos + CV_SunLightDir.xyz * SelfShadowSkip);
+	// Other characters with their own map (out of the cascades) - never this character's own map (r_ShadowsPerObjectForward)
+	sunVisibility = min(sunVisibility, Fwd_SamplePerObjectShadows(worldPos, asuint(CD_CustomData2.z)));
+#endif
+
+	// Display-referred target: texture colour, shadowed part multiplied by the tint.
+	const float3 shadowMul = lerp(1, lerp(1, ShadowTint.rgb, ShadowStrength), 1 - sunVisibility);
+	const float3 albedo = texel.rgb * MatDifColor.rgb;
+	const MmdToneMap toneMap = MmdGetToneMap();
+
+	// Edge line: strength 0 skips everything, so an entity with Outline off renders as before.
+	float outline = 0;
+	[branch] if (OutlineEdge > 0.5 && MmdOutlineEntityOn())
+		outline = MmdOutlineStrength(int2(IN.WPos.xy)) * OutlineOpacity;
+
+	float3 target = albedo * shadowMul;
+	if (outline > 0)
+		target = lerp(target, OutlineColor.rgb, outline);
+	float3 cScene = MmdDisplayToScene(target, toneMap);
+
+#if %MMD_SCENE_LIGHT
+	[branch] if (SceneLightInfluence > 0)
+	{
+		ForwardShadingAttribs fwdAttribs = (ForwardShadingAttribs)0;
+		fwdAttribs.screenUV = screenUV;
+		fwdAttribs.worldPos = IN.vView.xyz;
+		fwdAttribs.normal = -normalize(IN.vView.xyz);   // probes looked up toward the camera: no shape from normals
+		fwdAttribs.normalSpecProbe = fwdAttribs.normal;
+		fwdAttribs.albedo = albedo;
+		fwdAttribs.reflectance = 0;
+		fwdAttribs.smoothness = 0;
+
+		float3 diffuseAcc = CV_SunColor.xyz * sunVisibility * SCENE_BRDF_NORM_FACTOR;
+		float3 specularAcc = 0;
+	#if %_RT_TILED_SHADING
+		TiledForwardShading(fwdAttribs, diffuseAcc, specularAcc, ssFwdBilinearWrap, ssFwdComparison, false, true, true, true, false);
+	#endif
+		cScene = lerp(cScene, albedo * diffuseAcc, SceneLightInfluence);
+		if (outline > 0)
+			cScene = lerp(cScene, MmdDisplayToScene(OutlineColor.rgb, toneMap), outline);
+	}
+#endif
+
+	Fwd_ApplyFog(worldPos, IN.vView.xyz, IN.WPos, cScene);
+
+#if %MMD_AFTER_TONEMAP
+	OUT.Color.rgb = MmdSceneToDisplay(cScene, toneMap);
+#else
+	OUT.Color.rgb = cScene;
+#endif
+	OUT.Color.a = 1;
+#if %_RT_ALPHABLEND
+	OUT.Color.a = alpha;
+#endif
+
+	return OUT;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Outside outline (%MMD_HULL): the classic MMD edge, an inverted hull. The MMD Model component gives the skins of
+// an entity with Outline = Outside a copy of their material with this flag (sub-materials with Outline Edge 0 get
+// NoDraw) as IAttachment overlay material: CryAnimation draws each skin a second time with it, sharing the skinning,
+// morphs and cloth of the first draw. Here the vertices move out along their (skinned) normal and only back faces are
+// drawn (CullMode Front), in the Outline Color: where the body is, its own front faces are nearer and win the depth
+// test against the G-buffer depth; around it the pushed-out back faces remain as a band outside the silhouette.
+// - Width: MmdOutlinePixels() (MmdOutline.cfi): w x MMD_OUTLINE_PX pixels at 1080 lines, at most w x 3 mm in the world;
+//   under one pixel the band fades (alpha = width), under 0.15 pixel it is not drawn.
+// - No depth write, no G-buffer, no shadow, no velocity (forward transparent list only): depth of field, motion blur and
+//   fog see the line as whatever is behind it - it is drawn after fog with its own fog applied.
+// - Hard edges: a vertex split with different normals (PMX hard edge) opens a gap in the band there (no smoothed-normal
+//   channel; MMD has the same limitation; not the cause of the dashes below).
+// - Each band pixel is checked against the scene depth toward its part (MmdHullVisibility below): thin parts and
+//   parts lying close on others get no band.
+
+#define MMD_HULL_DEPTH_PUSH 3.0
+
+vert2FragGeneral MmdHullVS(app2vertGeneral IN)
+{
+	vert2FragGeneral OUT = (vert2FragGeneral)0;
+	streamPos vertPassPos = (streamPos)0;
+	vs_shared_output(IN, OUT, vertPassPos, false);
+
+	if (OutlineEdge < 0.5)
+	{
+		OUT.HPosition = float4(2, 2, 2, 1);   // no edge for this material: every vertex outside the view, nothing drawn
+		return OUT;
+	}
+
+	// camera-relative world position and the skinned world normal
+	const float3 n = normalize(mul((float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2]));
+	float3 p = OUT.vView.xyz;
+	const float z = max(-dot(p, CV_CameraFrontVector.xyz), 0.01);   // view depth (CV_CameraFrontVector points backwards, as CommonZPass uses it)
+	const float widthPx = MmdOutlinePixels(z);
+	if (widthPx < 0.15)
+	{
+		OUT.HPosition = float4(2, 2, 2, 1);   // far away: no band at all (it would only be speckles)
+		return OUT;
+	}
+	const float w = widthPx * MmdPixelWorldSize(z);
+	p += n * w;
+	// and a little away from the camera: where two parts touch (fingers, a hand on the sleeve) the band would fight the depth of
+	// the part behind it and show as a dashed line; MMD_HULL_DEPTH_PUSH widths back it only shows against what is clearly behind
+	p += normalize(p) * (w * MMD_HULL_DEPTH_PUSH);
+
+	const float4 hSrc = OUT.HPosition;   // the skin vertex itself, before the push
+	OUT.HPosition = mul(g_VS_ViewProjZeroMatr, float4(p, 1));
+	OUT.vView.xyz = p;
+	OUT.screenProj = HPosToScreenTC(OUT.HPosition);
+	OUT.baseTC.z = saturate(widthPx);   // a band under one pixel wide fades instead of breaking into speckles
+	// for the pixel shader's part test - the screen offset in pixels from the band back to its source vertex (the
+	// direction in which the band's own part lies) and the band width
+	OUT.vTangent = float4((hSrc.xy / hSrc.w - OUT.HPosition.xy / OUT.HPosition.w) * float2(0.5, -0.5) * CV_ScreenSize.xy, widthPx, 0);
+	return OUT;
+}
+
+// where the Outside band may show, judged from the scene depth alone (the source depth of a hull fragment is no
+// guide: the back faces at a silhouette are edge-on, one pixel of them spans centimetres of depth). From the band pixel
+// (depth behind it: dB) step toward the source vertex:
+// (1) the band's part is the first surface clearly nearer than dB, within the band width + 2 px. Clearly = at least
+//     MMD_HULL_GAP_PX pixel footprints nearer, full strength at twice that: a scale-invariant form of the usual hull depth
+//     offset - a strand lying 1 cm over the hair or a fur spike over the next spike gets no line at 4 m, an arm over the
+//     body and the body over the background keep it. No such surface (a sheet seen from its undrawn side, a cut-out
+//     texel, a band poking out from under a nearer part): no band.
+// (2) the part's visible width across, counted until the depth falls off behind it (a step at least MMD_HULL_PEER x the
+//     band's own step) or a part clearly in front covers it, must reach MMD_HULL_THIN_LO px + 2 band widths, full strength
+//     MMD_HULL_THIN_SPAN px wider: a strand or spike a few pixels wide draws no dashes (the Inside mode's minimum-feature
+//     rule). Both fade, so a part near a limit does not flicker on and off between frames.
+// Why (measured with a debug view of the depth gap behind each band pixel): the dashes inside a fur collar and
+// along hair strands were not z-fighting or split normals but real silhouettes of thin parts - fur spikes 5-15 cm in front
+// of the next spike or the coat, strands 0.5-2 cm over the hair - each a few pixels wide at 4 m, so their bands broke
+// into short pieces. The fixed 3-width depth push could not tell them from an arm over the body.
+#define MMD_HULL_GAP_PX     6.0
+#define MMD_HULL_THIN_LO    3.0
+#define MMD_HULL_THIN_SPAN  4.0
+#define MMD_HULL_MARCH      16
+#define MMD_HULL_PEER       0.5
+
+float MmdHullVisibility(float2 wpos, float2 toSrc, float widthPx)
+{
+	const float len = length(toSrc);
+	if (len < 0.25)
+		return 0;   // the push points at the camera: a back side seen face on, no silhouette here
+	const float2 u = toSrc / len;
+	const float  far = CV_NearFarClipDist.y;
+	const float  dB = MmdOutlineDepth(int2(wpos)) * far;
+	const float  full = MMD_HULL_THIN_LO + 2.0 * widthPx + MMD_HULL_THIN_SPAN;
+
+	float s = 0, width = -1, prev = 0, gapT = 0, peer = 0;
+	[loop] for (int i = 1; i <= MMD_HULL_MARCH; ++i)
+	{
+		const float d = MmdOutlineDepth(int2(floor(wpos + u * float(i)))) * far;
+		if (width < 0)
+		{
+			gapT = MMD_HULL_GAP_PX * MmdPixelWorldSize(d);
+			if (dB - d > gapT)
+			{
+				s = saturate((dB - d - gapT) / gapT);
+				peer = MMD_HULL_PEER * (dB - d);
+				width = 1;
+				prev = d;
+			}
+			else if (float(i) > widthPx + 2.0)
+				return 0;
+		}
+		else
+		{
+			// behind: only a step at least MMD_HULL_PEER x the band's own step ends the part (a strand lying on the hair
+			// does not end the hair mass seen against the background; as the Inside mode's peer rule); toward the camera
+			// the part's own surface may climb steeply near its rim (a sphere 10 cm across rises ~1 cm in the first pixel
+			// at 1 m), hence the wider limit on that side
+			const float t = max(gapT, 0.01 * d);
+			if (d - prev > max(t, peer) || prev - d > 4.0 * t)
+				break;
+			width += 1;
+			prev = d;
+			if (width >= full)
+				break;
+		}
+	}
+	return width < 0 ? 0 : s * saturate((width - MMD_HULL_THIN_LO - 2.0 * widthPx) / MMD_HULL_THIN_SPAN);
+}
+
+pixout MmdHullPS(vert2FragGeneral IN)
+{
+	pixout OUT = (pixout)0;
+
+#if %_RT_ALPHATEST
+	// a cut-out texel of the skin has no hull either (hair cards, lace)
+	const half4 texel = GetDiffuseTex(diffuseTex, IN.baseTC.xy);
+	clip(texel.a - Get_MaterialAlphaTest());
+#endif
+
+	const float3 worldPos = IN.vView.xyz + GetWorldViewPos();
+	float3 cScene = MmdDisplayToScene(OutlineColor.rgb, MmdGetToneMap());
+	Fwd_ApplyFog(worldPos, IN.vView.xyz, IN.WPos, cScene);
+
+	OUT.Color.rgb = cScene;
+	OUT.Color.a = OutlineOpacity * IN.baseTC.z * MmdHullVisibility(IN.WPos.xy, IN.vTangent.xy, IN.vTangent.z);
+#if %_RT_ALPHABLEND
+	OUT.Color.a *= MatDifColor.w;
+#endif
+	return OUT;
+}
+
+//////////////////////////////// technique ////////////////
+
+#if %MMD_HULL
+
+technique General
+{
+	pass p0
+	{
+		VertexShader = MmdHullVS() GeneralVS;
+		PixelShader = MmdHullPS() GeneralPS;
+
+		ZEnable = true;
+		ZWriteEnable = false;
+		ZFunc = LEqual;
+		CullMode = Front;
+
+		SrcBlend = SRC_ALPHA;
+		DestBlend = ONE_MINUS_SRC_ALPHA;
+		AlphaBlendEnable = true;
+	}
+}
+
+#else
+
+technique General
+<
+	string Script =
+		"TechniqueZ=ZPass;"
+		"TechniqueMotionBlur=MotionBlurPass;"
+		"TechniqueCustomRender=CustomRenderPass;"
+		"TechniqueShadowGen=ShadowGen;"
+		"TechniqueDebug=DebugPass;"
+>
+{
+	pass p0
+	{
+		VertexShader = MmdFlatVS() GeneralVS;
+		PixelShader = MmdFlatPS() GeneralPS;
+
+		ZEnable = true;
+		ZWriteEnable = false;
+		ZFunc = LEqual;
+		CullMode = Back;
+	}
+}
+
+#endif
+
+//////////////////////////////// Common techniques ////////////////
+
+#include "CommonZPass.cfi"
+#include "CommonMotionBlurPass.cfi"
+#include "CommonShadowGenPass.cfi"
+#include "CommonDebugPass.cfi"

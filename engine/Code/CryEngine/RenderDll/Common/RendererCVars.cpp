@@ -259,6 +259,25 @@ AllocateConstIntCVar(CRendererCVars, CV_r_ShadowMapsUpdate);
 AllocateConstIntCVar(CRendererCVars, CV_r_ShadowGenDepthClip);
 AllocateConstIntCVar(CRendererCVars, CV_r_ShadowPoolMaxFrames);
 int CRendererCVars::CV_r_ShadowsCache;
+int CRendererCVars::CV_r_ShadowsPerObjectForward;
+float CRendererCVars::CV_mmd_ShadeStrength;
+int CRendererCVars::CV_mmd_ToonShade;
+int CRendererCVars::CV_mmd_ShadeSelfShadow;
+int CRendererCVars::CV_mmd_ShadeMode;
+float CRendererCVars::CV_mmd_StatDepth;
+float CRendererCVars::CV_mmd_StatSaturation;
+float CRendererCVars::CV_mmd_StatHue;
+float CRendererCVars::CV_mmd_FaceShape;
+float CRendererCVars::CV_mmd_FaceSelfGap;
+float CRendererCVars::CV_mmd_SelfShadowLit;
+float CRendererCVars::CV_mmd_SelfShadowDark;
+float CRendererCVars::CV_mmd_SelfShadowSmooth;
+int CRendererCVars::CV_mmd_HairShadow;
+float CRendererCVars::CV_mmd_HairShadowWidth;
+int CRendererCVars::CV_mmd_HairShadowDebug;
+int CRendererCVars::CV_mmd_RimMethod;
+int CRendererCVars::CV_mmd_RimDebug;
+float CRendererCVars::CV_mmd_EyeShade;
 int CRendererCVars::CV_r_ShadowsCacheFormat;
 int CRendererCVars::CV_r_ShadowsScreenSpace;
 float CRendererCVars::CV_r_ShadowsScreenSpaceLength;
@@ -2624,6 +2643,78 @@ void CRendererCVars::InitCVars()
 	REGISTER_CVAR3("r_ShadowsParticleNormalEffect", CV_r_ShadowsParticleNormalEffect, 1.f, VF_DUMPTODISK,
 	               "Shadow taps on particles affected by normal and intensity (breaks lines and uniformity of shadows).\n"
 	               "Usage: r_ShadowsParticleNormalEffect [x], 1. is default");
+
+	REGISTER_CVAR3("r_ShadowsPerObjectForward", CV_r_ShadowsPerObjectForward, 1, VF_NULL,
+	               "Forward receivers that ask for it (MmdFlat) also sample the per-object sun shadow maps (e_ShadowsPerObject)\n"
+	               "of other casters - up to 12, nearest first - and skip the map of their own render node: characters with their\n"
+	               "own shadow map shadow each other but never themselves.\n"
+	               "0=off (cascades only), 1=on (default)");
+
+	// global overrides of the MmdShade shader's material parameters (A/B looks), reach it through the forward per-pass constants
+	// (cbPerObjectShadows.Info.yzw, SceneForward.cpp). Negative = each material's own value.
+	REGISTER_CVAR3("mmd_ShadeStrength", CV_mmd_ShadeStrength, -1.0f, VF_NULL,
+	               "MmdShade: overrides every material's Shade Strength K (0 = plain darkening of the texture colour, 1 = the measured\n"
+	               "shade colour rule, above 1 = exaggerated hue / chroma shift). -1 (default) = the material's value");
+	REGISTER_CVAR3("mmd_ToonShade", CV_mmd_ToonShade, -1, VF_NULL,
+	               "MmdShade: overrides every material's Toon Shade (two-tone N.L shade toward the sun). -1 (default) = the material's value,\n"
+	               "0 = off (only cast / self shadows shade), 1 = on");
+	REGISTER_CVAR3("mmd_ShadeSelfShadow", CV_mmd_ShadeSelfShadow, -1, VF_NULL,
+	               "MmdShade: overrides every material's Self Shadow (the character's own per-object sun shadow map: hair on the face, arm on\n"
+	               "the body). -1 (default) = the material's value, 0 = off (only other objects shadow it), 1 = on (one threshold with the\n"
+	               "terminator), 2 = on (own threshold, darkest wins)");
+	// more MmdShade overrides (cbPerObjectShadows.Info.w and .Mmd)
+	REGISTER_CVAR3("mmd_ShadeMode", CV_mmd_ShadeMode, -1, VF_NULL,
+	               "MmdShade: overrides every material's Shade Mode. -1 (default) = the material's value, 0 = toon (two-tone terminator),\n"
+	               "1 = natural (smooth wrapped light and soft shadows through the shade colour ramp), 2 = debug view (R face weight of the\n"
+	               "converter data, G own shadow map visibility, B visibility from other objects)");
+	REGISTER_CVAR3("mmd_StatDepth", CV_mmd_StatDepth, -10.0f, VF_NULL,
+	               "MmdShade: overrides every material's Stat Depth (shade lightness as a position in the measured spread of painted\n"
+	               "shades: 0 = the fitted rule, +1 = the darker 10 percent, -1 = the lighter 10 percent; -2..2). Below -9 (default) = material");
+	REGISTER_CVAR3("mmd_StatSaturation", CV_mmd_StatSaturation, -10.0f, VF_NULL,
+	               "MmdShade: overrides every material's Stat Saturation (shade chroma along the base hue as a position in the measured\n"
+	               "spread: +1 = the more saturated 10 percent, -1 = the less saturated; -2..2). Below -9 (default) = material");
+	REGISTER_CVAR3("mmd_StatHue", CV_mmd_StatHue, -10.0f, VF_NULL,
+	               "MmdShade: overrides every material's Stat Hue (shade hue turn as a position in the measured spread: +1 / -1 = the\n"
+	               "10 percent turned furthest toward larger / smaller OKLab hue angle; -2..2). Below -9 (default) = material");
+	// own-map (self shadow) tunables of MmdShade (cbMmdToonLight.Tune; the material constants are full)
+	REGISTER_CVAR3("mmd_FaceSelfGap", CV_mmd_FaceSelfGap, 0.0f, VF_NULL,
+	               "MmdShade: metres along the light within which face pixels ignore own-map occluders. 0 (default): the face skin is\n"
+	               "kept out of its own shadow by the shadow-gen push (MmdShadowGenPass.cfi), so hair shadows the face at any distance;\n"
+	               "used 0.03 (it also dropped bangs close to the forehead)");
+	REGISTER_CVAR3("mmd_SelfShadowLit", CV_mmd_SelfShadowLit, 0.8f, VF_NULL,
+	               "MmdShade: smoothed own-map visibility above which a pixel counts as fully lit (with mmd_SelfShadowDark: the remap that\n"
+	               "decides which partial cover by hair becomes shadow). Default 0.8 / 0.5: strands close together merge into one\n"
+	               "shape, single thin strands still drop; 0.5 / 0.1 drops most hair shadow");
+	REGISTER_CVAR3("mmd_SelfShadowDark", CV_mmd_SelfShadowDark, 0.5f, VF_NULL,
+	               "MmdShade: smoothed own-map visibility below which a pixel counts as fully in the self shadow");
+	REGISTER_CVAR3("mmd_SelfShadowSmooth", CV_mmd_SelfShadowSmooth, -1.0f, VF_NULL,
+	               "MmdShade: overrides every material's Self Shadow Smooth (kernel radius, metres); negative = material");
+	// hair shadow route of MmdShade (cbMmdToonLight.Info.yzw)
+	REGISTER_CVAR3("mmd_HairShadow", CV_mmd_HairShadow, 1, VF_NULL,
+	               "MmdShade self shadow (hair on face / body): 0 = older sparse kernel (49 taps, speckles), 1 (default) = smooth\n"
+	               "own-map field (every texel within Self Shadow Smooth, up to 7 texels, weighted; then the threshold), 2 = experimental:\n"
+	               "screen-space band toward the key on face skin instead of the field, darkest of both elsewhere (follows a Follow Camera /\n"
+	               "Own Rotation key; step artefacts at the mouth, little effect where the fringe ends at the eyes)");
+	REGISTER_CVAR3("mmd_HairShadowWidth", CV_mmd_HairShadowWidth, 0.02f, VF_NULL,
+	               "MmdShade: reach in metres of the screen-space hair band (mmd_HairShadow 2), toward the key across the view");
+	REGISTER_CVAR3("mmd_HairShadowDebug", CV_mmd_HairShadowDebug, 0, VF_NULL,
+	               "MmdShade hair shadow debug view: 0 off, 1 own map (R texel size in mm / 4, G one raw tap, B smooth field),\n"
+	               "2 face band (R band occlusion, G face weight, B occluders rejected as face)");
+	// MMD Toon Light back light (rim) of MmdShade (cbMmdToonLight.Ext.yz)
+	REGISTER_CVAR3("mmd_RimMethod", CV_mmd_RimMethod, 0, VF_NULL,
+	               "MmdShade back light rim: 0 (default) = depth step along the light's screen direction (rim on the edges facing the light,\n"
+	               "also on hair cards); 1 = depth step along the surface normal's screen direction, masked to the side facing the light\n"
+	               "(even width on smooth surfaces, no rim on hair cards facing the camera)");
+	REGISTER_CVAR3("mmd_RimDebug", CV_mmd_RimDebug, 0, VF_NULL,
+	               "MmdShade back light debug view: 0 off, 1 = R rim amount, G depth-step coverage, B light-side mask");
+	// eye parts of MmdShade (cbMmdToonLight.Ext.w)
+	REGISTER_CVAR3("mmd_EyeShade", CV_mmd_EyeShade, -1.0f, VF_NULL,
+	               "MmdShade: overrides every material's Eye Shade (how far a whole eye goes toward its shade colour when the eye is in\n"
+	               "shade or shadow: 0 = eyes always lit, 1 = as far as the skin; each eye takes one light value at its front centre, so no\n"
+	               "shadow edge crosses an eye; needs an MmdShade conversion with eye data). Below 0 (default) = the material's value (0.5)");
+	REGISTER_CVAR3("mmd_FaceShape", CV_mmd_FaceShape, -1.0f, VF_NULL,
+	               "MmdShade: overrides every material's Face Shape (blend of the face's mesh normals toward the head-ellipsoid normals\n"
+	               "baked by the converter, 0..1). -1 (default) = the material's value");
 
 	REGISTER_CVAR3_CB("r_ShadowsCache", CV_r_ShadowsCache, 0, VF_NULL,
 	                  "Replace all sun cascades above cvar value with cached (static) shadow map:\n"

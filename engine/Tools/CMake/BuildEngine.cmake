@@ -4,6 +4,15 @@
 option(PLUGIN_SCHEMATYC "Enables compilation of the Schematyc plugin (currently Schematyc2.dll)" OFF)
 option(PLUGIN_SCHEMATYC_EXPERIMENTAL "Enables compilation of the Experimental Schematyc plugin (Schematyc.dll)" ON)
 
+# CryMMD: MikuMikuDance import - the CryMMD plugin (CryMMD.dll), the converter mmdconv.exe with its tests, and the Sandbox
+# plugin EditorMMD. The engine-side support (renderer, CryAnimation, 3DEngine, the Mmd* shaders, mmd_* renderer cvars) is built
+# either way.
+if (WINDOWS)
+	option(PLUGIN_CRYMMD "Enables compilation of the CryMMD plugin, the mmdconv converter and the EditorMMD Sandbox plugin" ON)
+else()
+	set(PLUGIN_CRYMMD OFF)
+endif()
+
 option(OPTION_PAKTOOLS "Build .pak encryption tools" OFF)
 option(OPTION_RC "Include RC in the build" ${WINDOWS})
 

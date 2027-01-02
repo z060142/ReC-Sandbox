@@ -36,3 +36,9 @@ add_subdirectory(CinematicCamera/Module)
 
 # CryPhoneTracker: Android ARCore 6DoF pose + lens control receiver
 add_subdirectory(CryPhoneTracker/Module)
+
+# CryMMD: MikuMikuDance import - runtime plugin, converter (mmdconv) and its tests; option PLUGIN_CRYMMD (BuildEngine.cmake)
+if (PLUGIN_CRYMMD)
+	add_subdirectory(CryMMD/Module)
+	add_subdirectory(CryMMD)
+endif()

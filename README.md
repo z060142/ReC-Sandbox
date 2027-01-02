@@ -164,6 +164,20 @@ meshes, skinned meshes, skeletons and materials no longer show the previous asse
 textures, and are rendered with environment lighting, bounding-box framing and a grey studio
 background.
 
+### MikuMikuDance characters (CryMMD)
+
+PMX / PMD models, VMD dances, VPD poses, camera and light motions and music are imported in the
+Sandbox without the Resource Compiler and play in the edit viewport, in game mode and in the
+launcher. Hair, skirts and capes move on the engine's own simulators. Two shaders (MmdFlat, the
+texture colour on screen; MmdShade, toon shading with a shade colour derived from the texture),
+outlines, the MMD Toon Light component and two editor panes (MMD Tool, MMD Material) come with it.
+
+- Start at `engine/Code/CryPlugins/CryMMD/README.md`; the guides are in the `docs` folder next to it.
+- The CMake option `PLUGIN_CRYMMD` (default ON) decides whether the plugin, the editor plugin and
+  the converter are built. The engine changes are always built.
+- The same feature as a patch against stock CRYENGINE 5.7.1:
+  [CryMMDTool](https://github.com/z060142/CryMMDTool).
+
 ## Status
 
 - Verified on a physically lit interior and on the sample airfield in daylight.
@@ -171,8 +185,8 @@ background.
 - Stock CRYENGINE content is lit in arbitrary units and looks wrong on the scene-referred path
   until it is re-lit in physical units. `docs/SceneReferredContent.md` explains how.
 - The previous, display-referred pipeline is kept on the `stock-pipeline` branch and the
-  `stock-pipeline-base` tag. The `film-grain` branch is now merged into `main`; it is kept as a
-  historical branch.
+  `stock-pipeline-base` tag. The `film-grain` and `mmd` branches are merged into `main`; they are kept as
+  historical branches.
 
 ## Documentation
 

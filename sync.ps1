@@ -43,14 +43,17 @@ $baseHead = (git -C $DevRepo rev-parse --short $BaseRef).Trim()
 # 1. Patch series: one file per commit, plus one cumulative patch.
 $patchDir = Join-Path $root "patches"
 Reset-Dir $patchDir
-git -C $DevRepo format-patch -q --binary -o $patchDir "$BaseRef..$DevRef"
-git -C $DevRepo diff --binary "$BaseRef" "$DevRef" | Out-File -Encoding utf8 (Join-Path $patchDir "full.patch")
+# Development-only folders (unit tests, self-test helpers) stay out of the public tree. A commit that
+# touches nothing else produces no patch.
+$keep = @("--", ".", ":(exclude)Code/CryPlugins/CryMMD/Tests", ":(exclude)Code/CryPlugins/CryMMD/Module/selftest")
+git -C $DevRepo format-patch -q --binary -o $patchDir "$BaseRef..$DevRef" @keep
+git -C $DevRepo diff --binary "$BaseRef" "$DevRef" @keep | Out-File -Encoding utf8 (Join-Path $patchDir "full.patch")
 
 # 2. Source snapshot: every file added or modified on dev, in engine tree layout, so it can
 #    be dropped onto a pristine CRYENGINE 5.7.1 checkout. Deleted files are listed, not copied.
 $srcDir = Join-Path $root "engine"
 Reset-Dir $srcDir
-$changes = git -C $DevRepo diff --name-status "$BaseRef" "$DevRef"
+$changes = git -C $DevRepo diff --name-status "$BaseRef" "$DevRef" @keep
 $deleted = @()
 foreach ($line in $changes) {
     $parts = $line -split "`t"
@@ -85,7 +88,7 @@ foreach ($doc in ($docSources | Select-Object -Unique)) {
 }
 
 # 4. Manifest.
-$log = git -C $DevRepo log --oneline "$BaseRef..$DevRef"
+$log = git -C $DevRepo log --oneline "$BaseRef..$DevRef" @keep
 @(
     "# Sync manifest",
     "",
