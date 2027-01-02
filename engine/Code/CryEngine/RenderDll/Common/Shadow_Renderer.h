@@ -156,6 +156,8 @@ public:
 	int                             nShadowCacheLod;
 	uint8                           nLpvCascadeIndex = 0;         // e_LPVRsm only: which LPV cascade this RSM view feeds
 	uint8                           nWideDepthLayer = 0;          // e_WideDepth only: 0 is the near layer, 1 the far one
+	uint16                          nPerObjectIndex = 0;          // e_PerObject only: index in the 3D engine's custom frustum list (own depth target per index)
+	const IRenderNode*              pPerObjectCaster = nullptr;   // e_PerObject only: the one caster drawn into this map (compared, never dereferenced)
 	float                           fWideDepthScale = 1.0f;       // e_WideDepth only: extent of the layer relative to the view frustum of the camera
 	uint32                          m_Flags;
 

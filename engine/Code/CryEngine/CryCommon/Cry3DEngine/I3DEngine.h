@@ -2354,6 +2354,11 @@ struct I3DEngine : public IProcess
 	//! \param szBinaryStream - decoded stream + size.
 	virtual IStatObj* LoadDesignerObject(int nVersion, const char* szBinaryStream, int size) = 0;
 
+	//! Sets the direction to the sun (from the scene towards it; normalised here, with the same snapping as the time of day).
+	//! The time of day sets it again on its next update. Appended last so the slots before it keep their places (CryMMD, 
+	//! the light of an MMD light motion).
+	virtual void SetSunDir(const Vec3& vNewSunDir) = 0;
+
 	// </interfuscator:shuffle>
 };
 

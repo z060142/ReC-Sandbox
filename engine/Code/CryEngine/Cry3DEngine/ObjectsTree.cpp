@@ -702,8 +702,9 @@ FrustumMaskType COctreeNode::UpdateCullMask(uint32 onePassTraversalFrameId, uint
 
 				if (pFr->IsCached() || pFr->m_eFrustumType == ShadowMapFrustum::e_PerObject)
 				{
-					// cull casters not marked for shadow cache sliced update
-					if (onePassTraversalFrameId != passInfo.GetMainFrameID() || (onePassTraversalShadowCascades & BIT(pFr->nShadowMapLod)) == 0)
+					// cull casters not marked for shadow cache sliced update (per-object casters: their own bit, see kPerObjectTraversalLod)
+					const int markLod = (pFr->m_eFrustumType == ShadowMapFrustum::e_PerObject) ? kPerObjectTraversalLod : pFr->nShadowMapLod;
+					if (onePassTraversalFrameId != passInfo.GetMainFrameID() || (onePassTraversalShadowCascades & BIT(markLod)) == 0)
 					{
 						passCullMask &= ~FMBIT(passId);
 					}
@@ -2804,6 +2805,11 @@ void COctreeNode::RenderObjectIntoShadowViews(const SRenderingPassInfo& passInfo
 
 				// exclude from all non per-object sun cascades
 				if (bMarkedForPerObjectShadow && (pFr->m_eFrustumType != ShadowMapFrustum::e_PerObject) && (pFr->m_Flags & DLF_SUN))
+					continue;
+
+				// a per-object map holds its own caster only: the others have maps of their own that cover their shadows
+				// (stock drew every per-object caster into every per-object map, N^2 draws)
+				if (pFr->m_eFrustumType == ShadowMapFrustum::e_PerObject && pFr->pPerObjectCaster && pFr->pPerObjectCaster != pObj)
 					continue;
 
 				// exclude from cached cascade if not marked for it

@@ -1036,6 +1036,46 @@ struct IRendererEngineModule : public Cry::IDefaultModule
 };
 
 //! Main interface to the renderer implementation, wrapping the low-level graphics API
+//! MMD Toon Light (CryMMD): lights that only move the light value of MmdShade
+//! materials (never the scene, never a colour). Set once per frame by the CryMMD plugin through IRenderer::SetMmdToonLights; the
+//! renderer hands it to forward passes in CBPerPassForward.cbMmdToonLight (ForwardShading.cfi). Default = no toon light.
+struct SMmdToonLights
+{
+	enum { MaxModifiers = 4, MaxBackLights = 2 };
+	SMmdToonLights() : key(0, 0, 0, 0), shadeStrength(-1.0f), statDepth(-10.0f), statSaturation(-10.0f), statHue(-10.0f), shadeMode(-1), modifierCount(0),
+		backCount(0)
+	{
+		for (int i = 0; i < MaxModifiers; ++i)
+		{
+			modPosRadius[i] = Vec4(0, 0, 0, 0);
+			modParams[i] = Vec4(0, 0, 0, 0);
+			modAxisU[i] = Vec4(0, 0, 0, 0);
+			modAxisV[i] = Vec4(0, 0, 0, 0);
+			modExt[i] = Vec4(0, 0, 0, 0);
+		}
+		for (int i = 0; i < MaxBackLights; ++i)
+		{
+			backDir[i] = Vec4(0, 0, 0, 0);
+			backParams[i] = Vec4(0, 0, 0, 0);
+			backColor[i] = Vec4(0, 0, 0, 0);
+		}
+	}
+	Vec4  key;                           //!< xyz unit direction toward the light; w source: 0 = the sun (no key), 1 = world, 2 = camera-yaw frame (x right, y forward, z up)
+	float shadeStrength;                 //!< key overrides of the MmdShade material values (negative = not set); the mmd_ cvars still win
+	float statDepth, statSaturation, statHue;   //!< below -9 = not set
+	int   shadeMode;                     //!< negative = not set, 0 toon, 1 natural
+	int   modifierCount;                 //!< 0..MaxModifiers (point and area modifiers together)
+	Vec4  modPosRadius[MaxModifiers];    //!< world position (area: rectangle centre), radius (m; area: reach beyond the rectangle)
+	Vec4  modParams[MaxModifiers];       //!< x strength 0..1, y falloff exponent, z use normal 0..1, w action + 4 x shape (action 0 fill, 1 cut, 2 soften; shape 0 point, 1 area)
+	Vec4  modAxisU[MaxModifiers];        //!< area: xyz unit right axis of the rectangle, w half width (m)
+	Vec4  modAxisV[MaxModifiers];        //!< area: xyz unit up axis of the rectangle, w half height (m)
+	Vec4  modExt[MaxModifiers];          //!< x soften amount (multiplier of the transition width at full influence), yzw area facing direction (unit, the way the light travels)
+	int   backCount;                     //!< back lights (rim), 0..MaxBackLights
+	Vec4  backDir[MaxBackLights];        //!< xyz unit direction toward the light; w source 1 world, 2 camera-yaw frame, 3 opposite of the key (xyz unused)
+	Vec4  backParams[MaxBackLights];     //!< x width in pixels at 1080 lines, y strength 0..1, z face reduce 0..1, w flags (1 inner edges, 2 bloom, 4 custom colour)
+	Vec4  backColor[MaxBackLights];      //!< rgb custom colour (display linear), w 0
+};
+
 struct IRenderer//: public IRendererCallbackServer
 {
 	enum EViewportType : uint8
@@ -1832,6 +1872,11 @@ struct IRenderer//: public IRendererCallbackServer
 private:
 	//! Use private for EF_Query to prevent client code to submit arbitrary combinations of output data/size.
 	virtual void EF_QueryImpl(ERenderQueryTypes eQuery, void* pInOut0, uint32 nInOutSize0, void* pInOut1, uint32 nInOutSize1) = 0;
+
+public:
+	//! CryMMD: the MMD Toon Lights of this frame (main thread; handed to the render thread in order). Appended last so no
+	//! existing slot moves; the default does nothing (renderers without MmdShade).
+	virtual void SetMmdToonLights(const SMmdToonLights& /*lights*/) {}
 };
 
 struct SShaderCacheStatistics

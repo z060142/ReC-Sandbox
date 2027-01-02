@@ -1041,6 +1041,10 @@ public:
 	virtual void                SetShadowJittering(float shadowJittering) override;
 	virtual float               GetShadowJittering() const override;
 
+	// CryMMD: MMD Toon Lights (main thread -> m_mmdToonLightsRT on the render thread; ForwardShading.cfi cbMmdToonLight)
+	virtual void                SetMmdToonLights(const SMmdToonLights& lights) override;
+	SMmdToonLights              m_mmdToonLightsRT;
+
 	virtual void*               FX_AllocateCharInstCB(SSkinningData*, uint32) { return NULL; }
 	virtual void                FX_ClearCharInstCB(uint32)                    {}
 

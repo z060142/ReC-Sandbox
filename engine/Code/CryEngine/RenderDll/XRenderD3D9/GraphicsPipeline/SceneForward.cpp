@@ -23,8 +23,16 @@ struct SPerPassConstantBuffer
 	CSceneForwardStage::SCloudShadingParams   cbClouds;
 #if defined(FEATURE_SVO_GI)
 	CSvoRenderer::SForwardParams              cbSVOGI;
+#else
+	Vec4                                      cbSVOGIPadding;     // the HLSL block always has cbSVOGI
 #endif
+	CSceneForwardStage::SToneMapParams        cbToneMap;
+	CShadowUtils::SPerObjectShadowsSamplingInfo cbPerObjectShadows;   // ForwardShading.cfi cbPerObjectShadows
+	CSceneForwardStage::SMmdToonLightParams   cbMmdToonLight;       // ForwardShading.cfi cbMmdToonLight (last: no offset moves)
 };
+
+// Same constant as ToneMapping.cpp: the EV window that makes ComputeExposure() return 1 (scene-referred exposure stage).
+static const float kForwardSceneReferredUnityEV = 13.0245867f;
 
 CSceneForwardStage::CSceneForwardStage(CGraphicsPipeline& graphicsPipeline)
 	: CGraphicsPipelineStage(graphicsPipeline)
@@ -650,6 +658,62 @@ bool CSceneForwardStage::CreatePipelineStates(DevicePipelineStatesArray* pStateA
 	return bFullyCompiled;
 }
 
+CTexture* CSceneForwardStage::UpdatePerObjectShadowArray(const CShadowUtils::SPerObjectShadowMaps& maps, int32 count)
+{
+	// A small placeholder keeps the slot's type (Texture2DArray) while nothing is sampled (count 0 in cbPerObjectShadows).
+	if (!m_pPerObjectShadowDummy)
+	{
+		// 2 slices: a 1-slice array gets no array views (DeviceResources_D3D11.inl). GetOrCreateTextureArray returns a reference.
+		m_pPerObjectShadowDummy.Assign_NoAddRef(CTexture::GetOrCreateTextureArray(m_graphicsPipeline.MakeUniqueTexIdentifierName("$PerObjectShadowsForwardDummy").c_str(),
+			4, 4, 2, 1, eTT_2DArray, FT_NOMIPS | FT_DONT_STREAM | FT_USAGE_DEPTHSTENCIL, eTF_D32F));
+	}
+	if (count <= 0 || !maps.pShadowMap[0])
+		return m_pPerObjectShadowDummy.get();
+
+	// All copied maps have the first map's size and format (CShadowUtils::GetForwardPerObjectShadows); the array grows in steps
+	// of 4 slices and is created again when the size or format changes.
+	const CTexture* pFirst = maps.pShadowMap[0];
+	const int32 slices = ((count + 3) / 4) * 4;
+	CTexture* pArray = m_pPerObjectShadowArray.get();
+	if (!pArray || pArray->GetWidth() != pFirst->GetWidth() || pArray->GetHeight() != pFirst->GetHeight() ||
+	    pArray->GetDstFormat() != pFirst->GetDstFormat() || int32(pArray->StreamGetNumSlices()) < slices)
+	{
+		const string name = string().Format("$PerObjectShadowsForward_%dx%dx%d_%d", pFirst->GetWidth(), pFirst->GetHeight(), slices, int(pFirst->GetDstFormat()));
+		_smart_ptr<CTexture> pNew;
+		pNew.Assign_NoAddRef(CTexture::GetOrCreateTextureArray(m_graphicsPipeline.MakeUniqueTexIdentifierName(name.c_str()).c_str(),
+			pFirst->GetWidth(), pFirst->GetHeight(), slices, 1, eTT_2DArray, FT_NOMIPS | FT_DONT_STREAM | FT_USAGE_DEPTHSTENCIL, pFirst->GetDstFormat()));
+		m_pPerObjectShadowArray = pNew;   // the previous array (other size / fewer slices) is released
+		pArray = m_pPerObjectShadowArray.get();
+		m_perObjectShadowCopyFrame = -1;
+		if (!pArray || !pArray->GetDevTexture())
+			return m_pPerObjectShadowDummy.get();
+	}
+
+	// Copy once per frame and view (UpdatePerPassResources runs several times per frame); the maps are complete by now
+	// (shadow maps are drawn before any forward pass).
+	const CRenderView* pRenderView = RenderView();
+	if (m_perObjectShadowCopyFrame != pRenderView->GetFrameId() || m_pPerObjectShadowCopyView != pRenderView)
+	{
+		m_perObjectShadowCopyFrame = pRenderView->GetFrameId();
+		m_pPerObjectShadowCopyView = pRenderView;
+		for (int32 i = 0; i < count; ++i)
+		{
+			CTexture* pSrc = maps.pShadowMap[i];
+			if (!pSrc || !pSrc->GetDevTexture())
+				continue;
+			const SResourceRegionMapping mapping =
+			{
+				{ 0, 0, 0, 0 },                                     // source: the whole map (depth: whole subresource)
+				{ 0, 0, 0, D3D11CalcSubresource(0, i, 1) },        // destination: slice i
+				{ pSrc->GetWidth(), pSrc->GetHeight(), 1, 1 },
+				0
+			};
+			GetDeviceObjectFactory().GetCoreCommandList().GetCopyInterface()->Copy(pSrc->GetDevTexture(), pArray->GetDevTexture(), mapping);
+		}
+	}
+	return pArray;
+}
+
 bool CSceneForwardStage::UpdatePerPassResources(bool bOnInit, bool bShadowMask, bool bFog)
 {
 	CRenderView* pRenderView = RenderView();
@@ -664,6 +728,13 @@ bool CSceneForwardStage::UpdatePerPassResources(bool bOnInit, bool bShadowMask, 
 
 	auto resourceSetsToBuild = GetResourceSetsToBuild();
 
+	// Per-object sun shadow maps for forward receivers: a small placeholder array at init and while switched off (count 0),
+	// so the slot and the layout stay the same.
+	CShadowUtils::SPerObjectShadowsSamplingInfo perObjectShadows;
+	CShadowUtils::SPerObjectShadowMaps perObjectShadowMaps;
+	CShadowUtils::GetForwardPerObjectShadows(perObjectShadows, perObjectShadowMaps, bOnInit ? nullptr : pRenderView, CRendererCVars::CV_r_ShadowsPerObjectForward != 0);
+	CTexture* pPerObjectShadowArray = UpdatePerObjectShadowArray(perObjectShadowMaps, bOnInit ? 0 : int32(perObjectShadows.info.x));
+
 	if (!bOnInit)
 	{
 		PREFAST_SUPPRESS_WARNING(6263)
@@ -673,6 +744,36 @@ bool CSceneForwardStage::UpdatePerPassResources(bool bOnInit, bool bShadowMask, 
 			CShadowUtils::GetShadowCascadesSamplingInfo(cb->cbShadowSampling, pRenderView);
 
 		FillCloudShadingParams(cb->cbClouds, true);
+		FillToneMapParams(cb->cbToneMap);
+		cb->cbPerObjectShadows = perObjectShadows;
+		{
+			// the MMD Toon Lights of this frame (CRenderer::SetMmdToonLights); zero = none, MmdShade as before
+			const SMmdToonLights& toon = gRenDev->m_mmdToonLightsRT;
+			const int n = std::max(0, std::min<int>(toon.modifierCount, SMmdToonLights::MaxModifiers));
+			cb->cbMmdToonLight.Key = toon.key;
+			cb->cbMmdToonLight.Info = Vec4(float(n), float(CRendererCVars::CV_mmd_HairShadow), CRendererCVars::CV_mmd_HairShadowWidth,
+			                               float(CRendererCVars::CV_mmd_HairShadowDebug));   // yzw hair shadow route
+			cb->cbMmdToonLight.Tune = Vec4(CRendererCVars::CV_mmd_FaceSelfGap, CRendererCVars::CV_mmd_SelfShadowLit, CRendererCVars::CV_mmd_SelfShadowDark,
+			                               CRendererCVars::CV_mmd_SelfShadowSmooth);
+			for (int i = 0; i < SMmdToonLights::MaxModifiers; ++i)
+			{
+				cb->cbMmdToonLight.PosRadius[i] = i < n ? toon.modPosRadius[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.Params[i] = i < n ? toon.modParams[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.AxisU[i] = i < n ? toon.modAxisU[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.AxisV[i] = i < n ? toon.modAxisV[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.ModExt[i] = i < n ? toon.modExt[i] : Vec4(0, 0, 0, 0);
+			}
+			// back lights (rim); zero count = no rim code runs
+			const int nb = std::max(0, std::min<int>(toon.backCount, SMmdToonLights::MaxBackLights));
+			cb->cbMmdToonLight.Ext = Vec4(float(nb), float(CRendererCVars::CV_mmd_RimMethod), float(CRendererCVars::CV_mmd_RimDebug),
+			                              CRendererCVars::CV_mmd_EyeShade);   // w Eye Shade override
+			for (int i = 0; i < SMmdToonLights::MaxBackLights; ++i)
+			{
+				cb->cbMmdToonLight.BackDir[i] = i < nb ? toon.backDir[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.BackParams[i] = i < nb ? toon.backParams[i] : Vec4(0, 0, 0, 0);
+				cb->cbMmdToonLight.BackColor[i] = i < nb ? toon.backColor[i] : Vec4(0, 0, 0, 0);
+			}
+		}
 
 		if (pFogStage)    pFogStage   ->FillForwardParams(cb->cbFog, bFog);
 		if (pVolFogStage) pVolFogStage->FillForwardParams(cb->cbVoxelFog, bFog);
@@ -741,6 +842,11 @@ bool CSceneForwardStage::UpdatePerPassResources(bool bOnInit, bool bShadowMask, 
 			resources.SetTexture(39, CRendererResources::s_ptexNoise3D, EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
 			resources.SetTexture(40, CRendererResources::s_ptexEnvironmentBRDF, EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
 			resources.SetTexture(45, (pRenderView && pRenderView->IsRecursive()) ? CRendererResources::s_ptexBlackCM : CRendererResources::s_ptexDefaultProbeCM, EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
+
+			// The tone mapper's adapted luminance (1x1, written by CAutoExposureStage::AdjustExposure of the previous frame), so
+			// forward shaders can know the exposure the tone mapper will apply (cbToneMap.Mode.z says whether it is real).
+			CTexture* pAdaptedLum = (!bOnInit && CRendererResources::s_ptexCurLumTexture) ? CRendererResources::s_ptexCurLumTexture : CRendererResources::s_ptexBlack;
+			resources.SetTexture(ePerPassTexture_AdaptedLuminance, pAdaptedLum, EDefaultResourceViews::Default, EShaderStage_Pixel);
 
 			if (includeTransparentPassResources) // Transparent pass only: allow writing motion vectors
 			{
@@ -869,6 +975,8 @@ bool CSceneForwardStage::UpdatePerPassResources(bool bOnInit, bool bShadowMask, 
 				resources.SetTexture(29, cascades.pShadowMap[3], EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
 				resources.SetTexture(30, CRendererResources::s_ptexWhite, EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
 				resources.SetTexture(31, CRendererResources::s_ptexShadowJitterMap, EDefaultResourceViews::Default, EShaderStage_AllWithoutCompute);
+
+				resources.SetTexture(CShadowUtils::ForwardPerObjectShadowSlot, pPerObjectShadowArray, EDefaultResourceViews::Default, EShaderStage_Pixel);
 			}
 
 			{
@@ -1327,6 +1435,25 @@ void CSceneForwardStage::ExecuteMinimum(CTexture* pColorTex, CTexture* pDepthTex
 		renderItemDrawer.JobifyDrawSubmission();
 		renderItemDrawer.WaitForDrawSubmission();
 	}
+}
+
+void CSceneForwardStage::FillToneMapParams(SToneMapParams& toneMap) const
+{
+	// The constants CToneMappingStage::ExecuteToneMapping sets for HDRFinalPass, read the same way, so that a forward
+	// shader can apply the inverse of the display chain (MmdFlat) without copies in its material.
+	Vec4 hdrSetupParams[5];
+	gEnv->p3DEngine->GetHDRSetupParams(hdrSetupParams);
+
+	const bool bSceneReferred    = CRendererResources::IsSceneReferredStage(3);
+	const bool bSceneReferredExp = CRendererResources::IsSceneReferredStage(2);
+	const bool bKrawczyk         = !bSceneReferred && !bSceneReferredExp && CRenderer::CV_r_HDREyeAdaptationMode == 2;
+
+	toneMap.FilmCurve     = hdrSetupParams[0];
+	toneMap.BloomColor    = hdrSetupParams[1] * Vec4(Vec3(1.0f / 8.0f), 1.0f);
+	toneMap.ColorBalance  = hdrSetupParams[2];
+	toneMap.EyeAdaptation = bSceneReferredExp ? Vec4(kForwardSceneReferredUnityEV, kForwardSceneReferredUnityEV, 0.0f, 1.0f)
+	                                          : ((CRenderer::CV_r_HDREyeAdaptationMode == 2) ? hdrSetupParams[4] : hdrSetupParams[3]);
+	toneMap.Mode          = Vec4(bKrawczyk ? 2.0f : 1.0f, bSceneReferred ? 1.0f : 0.0f, CRendererResources::s_ptexCurLumTexture ? 1.0f : 0.0f, 0.0f);
 }
 
 void CSceneForwardStage::FillCloudShadingParams(SCloudShadingParams& cloudParams, bool enable) const

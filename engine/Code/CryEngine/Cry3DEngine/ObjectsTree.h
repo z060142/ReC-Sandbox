@@ -467,6 +467,12 @@ public:
 	void                SetVisArea(CVisArea* pVisArea);
 	void                SetTerrainNode(struct CTerrainNode* node) { m_pTerrainNode = node; }
 	static void         SetTraversalFrameId(IRenderNode* pObj, uint32 onePassTraversalFrameId, int shadowFrustumLod);
+
+	// Fixed traversal-marking bit of the per-object sun shadow casters (I3DEngine::AddPerObjectShadow). Stock 5.7.1 marked
+	// them with lod ~0 (BIT(-1)) while the per-object frustum tested BIT(nShadowMapLod = 0), so the caster left the sun
+	// cascades but was never drawn into its own map. A bit of its own (like ShadowCacheGenerator::kLPVRsmTraversalLod)
+	// cannot collide with the cached cascades, which mark with their lod (< 8).
+	static const int    kPerObjectTraversalLod = 29;
 	static COctreeNode* Create(const AABB& box, struct CVisArea* pVisArea, COctreeNode* pParent = NULL);
 
 protected:

@@ -1,0 +1,426 @@
+// Copyright 2017-2021 Crytek GmbH / Crytek Group. All rights reserved.
+
+/////////////////////////////////////////////
+// Has to be included after VolumetricFog.cfi
+/////////////////////////////////////////////
+
+// Samplers
+SamplerState            ssFwdBilinearWrap      : register(s10);
+SamplerComparisonState  ssFwdComparison        : register(s11);
+
+// Resources
+Texture2D               Fwd_SceneTarget        : register(t25);
+Texture2D               Fwd_ShadowMap0         : register(t26);
+Texture2D               Fwd_ShadowMap1         : register(t27);
+Texture2D               Fwd_ShadowMap2         : register(t28);
+Texture2D               Fwd_ShadowMap3         : register(t29);
+Texture2D               Fwd_CloudShadowMap     : register(t30);
+Texture2D               Fwd_ShadowNoise        : register(t31);
+Texture2D               Fwd_SceneDepth         : register(t32);
+Texture2DArray<float4>  Fwd_SunShadowMask      : register(t38);
+Texture3D<float4>       Fwd_volFogTex          : register(t42);
+TextureCube<float4>     Fwd_volFogEnvTex0      : register(t43);
+TextureCube<float4>     Fwd_volFogEnvTex1      : register(t44);
+TextureCube<float4>     Fwd_GlobalProbe        : register(t45);
+Texture2D<float2>       Fwd_AdaptedLum         : register(t50);   // tone mapper's adapted luminance (.x avg luminance, .y illuminance), see cbToneMap
+Texture2DArray          Fwd_PerObjShadows      : register(t51);   // per-object sun shadow maps of other casters, see cbPerObjectShadows
+
+// Constants
+cbuffer CBPerPassForward : register(b5)
+{
+	// Fog parameters
+	struct
+	{
+		float4 vfParams;
+		float4 vfRampParams;
+		float4 vfSunDir;
+		float3 vfColGradBase;
+		float  padding0;
+		float3 vfColGradDelta;
+		float  padding1;
+		float4 vfColGradParams;
+		float4 vfColGradRadial;
+		float4 vfShadowDarkening;
+		float4 vfShadowDarkeningSunAmb;
+	} cbFog;
+
+	// Voxel-based volumetric fog parameters
+	struct
+	{
+		float4 vfSamplingParams;
+		float4 vfDistributionParams;
+		float4 vfScatteringParams;
+		float4 vfScatteringBlendParams;
+		float4 vfScatteringColor;
+		float4 vfScatteringSecondaryColor;
+		float4 vfHeightDensityParams;
+		float4 vfHeightDensityRampParams;
+		float4 vfDistanceParams;
+		float4 vfGlobalEnvProbeParams0;
+		float4 vfGlobalEnvProbeParams1;
+	} cbVoxelFog;
+
+	// Forward shadow map sampling parameters
+	struct
+	{
+		float4x4 TexGen0;
+		float4x4 TexGen1;
+		float4x4 TexGen2;
+		float4x4 TexGen3;
+
+		float4 vInvShadowMapSize;
+		float4 fDepthTestBias;
+		float4 fOneDivFarDist;
+		float4 fKernelRadius;
+
+		float4 CloudShadowParams;
+		float4 CloudShadowAnimParams;
+
+		float4 irreg_kernel_2d[8];  // HALF_MAX_SHADOW_SAMPLES_NUM
+	} cbShadowSampling;
+	
+	struct
+	{
+		float4 CloudShadingColorSun;
+		float4 CloudShadingColorSky;
+	} cbClouds;
+	
+	struct
+	{
+		float4 IntegrationMode;
+	} cbSVOGI;
+
+	// The tone mapper's constants as HDRFinalPass gets them (SceneForward.cpp FillToneMapParams), for forward shaders that
+	// need to know the display chain (MmdFlat): HDRFilmCurve, HDRBloomColor (already / 8), HDRColorBalance (.a saturation),
+	// HDREyeAdaptation; Mode.x 2 = Krawczyk exposure (r_HDREyeAdaptationMode 2) / 1 = EV, .y 1 = scene-referred display
+	// chain (not the film curve), .z 1 = Fwd_AdaptedLum holds the adapted luminance.
+	struct
+	{
+		float4 FilmCurve;
+		float4 BloomColor;
+		float4 ColorBalance;
+		float4 EyeAdaptation;
+		float4 Mode;
+	} cbToneMap;
+
+	// Per-object sun shadow maps (I3DEngine::AddPerObjectShadow) for forward receivers that ask for them (MmdFlat, MmdShade):
+	// slices of Fwd_PerObjShadows, nearest casters first. Params: x 1 / far, y depth bias, z filter radius in texture space,
+	// w caster id (uint bits, compared with CD_CustomData2.z of the receiver). Info.x number of valid maps (0 = off).
+	// Info.yzw and Mmd: MmdShade's global overrides (ShadowUtils.cpp GetForwardPerObjectShadows); nothing else reads them.
+	struct
+	{
+		float4x4 TexGen[12];
+		float4   Params[12];
+		float4   Info;
+		float4   Mmd;
+	} cbPerObjectShadows;
+
+	// MMD Toon Light (CryMMD; SceneForward.cpp fills it from IRenderer::SetMmdToonLights): only MmdShade reads it.
+	// Key: xyz unit direction toward the light, w source (0 the sun = no key, 1 world, 2 camera-yaw frame x right y forward z up).
+	// Info.x number of modifiers. PosRadius: world position, radius (m). Params: x signed strength (+ fill, - cut), y falloff
+	// exponent, z use normal 0..1. Tune (cvars): x face self gap (m), y / z own-map remap lit / dark, w kernel radius override.
+	// Params.x strength 0..1, Params.w action (0 fill, 1 cut, 2 soften) + 4 x shape (0 point, 1 area); area: AxisU / AxisV
+	// unit axes + half sizes, ModExt.x soften amount, ModExt.yzw facing. Ext: x back light count, y rim method, z rim debug.
+	// BackDir: xyz toward the light, w source (1 world, 2 camera-yaw frame, 3 opposite of the key); BackParams: x width px at 1080
+	// lines, y strength, z face reduce, w flags (1 inner edges, 2 bloom, 4 custom colour); BackColor.rgb custom colour.
+	struct
+	{
+		float4 Key;
+		float4 Info;
+		float4 Tune;
+		float4 PosRadius[4];
+		float4 Params[4];
+		float4 Ext;
+		float4 AxisU[4];
+		float4 AxisV[4];
+		float4 ModExt[4];
+		float4 BackDir[2];
+		float4 BackParams[2];
+		float4 BackColor[2];
+	} cbMmdToonLight;
+};
+
+#include "TiledShading.cfi"
+
+SShadowSamplingParams GetShadowSamplingParams()
+{
+	SShadowSamplingParams s;
+
+    s.TexGen0 = cbShadowSampling.TexGen0;
+    s.TexGen1 = cbShadowSampling.TexGen1;
+    s.TexGen2 = cbShadowSampling.TexGen2;
+    s.TexGen3 = cbShadowSampling.TexGen3;
+
+    s.vInvShadowMapSize = cbShadowSampling.vInvShadowMapSize;
+    s.fDepthTestBias = cbShadowSampling.fDepthTestBias; // defines how hard depth test is (default is 100 - hard test)
+    s.fOneDivFarDist = cbShadowSampling.fOneDivFarDist;
+    s.fKernelRadius = cbShadowSampling.fKernelRadius;
+
+    s.CloudShadowParams = cbShadowSampling.CloudShadowParams;
+    s.CloudShadowAnimParams = cbShadowSampling.CloudShadowAnimParams;
+
+    s.irreg_kernel_2d = cbShadowSampling.irreg_kernel_2d;
+
+    return s;
+}
+
+float Fwd_SampleSunShadowMaps(float3 worldPos)
+{
+	ShadowCascades shadowCascades;
+	shadowCascades.shadowMap0 = Fwd_ShadowMap0;
+	shadowCascades.shadowMap1 = Fwd_ShadowMap1;
+	shadowCascades.shadowMap2 = Fwd_ShadowMap2;
+	shadowCascades.shadowMap3 = Fwd_ShadowMap3;
+	shadowCascades.cloudShadowTex = Fwd_CloudShadowMap;
+	
+	ShadowSamplingContext samplingContext;
+	samplingContext.comparisonSampler = ssFwdComparison;
+	samplingContext.pointSamplerWrap = ssPointWrap;
+	samplingContext.pointSamplerClamp = ssPointClamp;
+	samplingContext.bilinearSamplerWrap = ssFwdBilinearWrap;
+	samplingContext.noiseTex = Fwd_ShadowNoise;
+	
+	return 1 - ShadowDepthTest(GetShadowSamplingParams(), shadowCascades, samplingContext, worldPos);
+}
+
+// Lit fraction (1 = unshadowed) of one per-object map; 1 for the receiver's own map and outside the map. Fixed 12-tap Poisson
+// disk, no per-pixel rotation: a penumbra does not crawl while the caster's map (it follows the caster's box) moves.
+float Fwd_PerObjectShadowLit(int i, float3 worldPos, uint receiverId)
+{
+	const float4 prm = cbPerObjectShadows.Params[i];
+	if (asuint(prm.w) == receiverId)
+		return 1;
+
+	float4 p = mul(cbPerObjectShadows.TexGen[i], float4(worldPos, 1));
+	p.xy /= p.w;
+	p.z = p.z * prm.x - prm.y;
+	if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1 || p.z > 1)
+		return 1;
+
+	const float2 taps[12] =
+	{
+		float2(-0.326, -0.406), float2(-0.840, -0.074), float2(-0.696,  0.457), float2(-0.203,  0.621),
+		float2( 0.962, -0.195), float2( 0.473, -0.480), float2( 0.519,  0.767), float2( 0.185, -0.893),
+		float2( 0.507,  0.064), float2( 0.896,  0.412), float2(-0.322, -0.933), float2(-0.792, -0.598)
+	};
+	float lit = 0;
+	[unroll] for (int k = 0; k < 12; ++k)
+		lit += Fwd_PerObjShadows.SampleCmpLevelZero(ssFwdComparison, float3(p.xy + taps[k] * prm.z, i), p.z);
+	lit *= 1.0 / 12.0;
+	return lit * lit;   // same sharpening as the cascades and the screen mask (pow 2)
+}
+
+// Sun visibility from every per-object map except the receiver's own (receiverId = asuint(CD_CustomData2.z)).
+float Fwd_SamplePerObjectShadows(float3 worldPos, uint receiverId)
+{
+	const int count = (int)cbPerObjectShadows.Info.x;
+	float lit = 1;
+	[loop] for (int i = 0; i < count; ++i)
+		lit = min(lit, Fwd_PerObjectShadowLit(i, worldPos, receiverId));
+	return lit;
+}
+
+SFogParams GetFogParams()
+{
+	SFogParams params;
+
+	params.viewPos.xyz = g_VS_WorldViewPos.xyz;
+	params.padding0 = 0.0f;
+
+	params.heightDensityScale = cbFog.vfParams.x;
+	params.heightDensityAtBaseHeight = cbFog.vfParams.y;
+	params.heightDiffFromBase = cbFog.vfParams.z;
+	params.expHeightDiffFromBase = cbFog.vfParams.w;
+
+	params.rampParams = cbFog.vfRampParams;
+
+	params.sunDir = cbFog.vfSunDir.xyz;
+	params.densityClamp = cbFog.vfSunDir.w;
+
+	params.colGradBase = cbFog.vfColGradBase;
+	params.padding1 = 0.0f;
+
+	params.colGradDelta = cbFog.vfColGradDelta;
+	params.padding2 = 0.0f;
+
+	params.heightColGradScale = cbFog.vfColGradParams.x;
+	params.heightColGradOffset = cbFog.vfColGradParams.y;
+	params.radialSizeCtrl = cbFog.vfColGradParams.z;
+	params.radialLobeCtrl = cbFog.vfColGradParams.w;
+
+	params.radialColor = cbFog.vfColGradRadial.xyz;
+	params.invZFar = cbFog.vfColGradRadial.w;
+
+	return params;
+}
+
+SVolumetricFogParams GetVolumetricFogParams()
+{
+	SVolumetricFogParams params;
+
+	params.sunDir = CV_SunLightDir.xyz;
+	params.padding0 = 0.0f;
+
+	params.nearDist = cbVoxelFog.vfSamplingParams.x;
+	params.invFarMinusNearDist = cbVoxelFog.vfSamplingParams.y;
+	params.maxIndex = cbVoxelFog.vfSamplingParams.z;
+	params.invMaxIndex = cbVoxelFog.vfSamplingParams.w;
+
+	params.screenSize = CV_ScreenSize.xy;
+	params.farMinusNearDist = cbVoxelFog.vfDistributionParams.y;
+	params.invMaxIndexMinusOne = cbVoxelFog.vfDistributionParams.z;
+
+	params.viewPos = g_VS_WorldViewPos.xyz;
+	params.framwCountJitter = cbVoxelFog.vfDistributionParams.w;
+
+	params.scatterCoefficient = cbVoxelFog.vfScatteringParams.x;
+	params.extinctionCoefficient = cbVoxelFog.vfScatteringParams.y;
+	params.blendFactor = cbVoxelFog.vfScatteringBlendParams.x;
+	params.blendMode = cbVoxelFog.vfScatteringBlendParams.y;
+
+	params.cDiffuse1 = cbVoxelFog.vfScatteringColor.xyz;
+	params.padding1 = 0.0f;
+
+	params.cDiffuse2 = cbVoxelFog.vfScatteringSecondaryColor.xyz;
+	params.padding2 = 0.0f;
+
+	params.anisotropy1.x = cbVoxelFog.vfScatteringParams.z;
+	params.anisotropy1.y = cbVoxelFog.vfScatteringParams.w;
+	params.anisotropy2.x = cbVoxelFog.vfScatteringColor.w;
+	params.anisotropy2.y = cbVoxelFog.vfScatteringSecondaryColor.w;
+
+	params.heightDensityScale = cbVoxelFog.vfHeightDensityParams.x;
+	params.densityAtViewer = cbVoxelFog.vfHeightDensityParams.y;
+	params.fogVisibility = cbVoxelFog.vfHeightDensityParams.z;
+	params.clampTransmittance = cbVoxelFog.vfHeightDensityParams.w;
+
+	params.rampStart = cbVoxelFog.vfHeightDensityRampParams.x;
+	params.rampEnd = cbVoxelFog.vfHeightDensityRampParams.y;
+	params.oneOverRampDiff = cbVoxelFog.vfHeightDensityRampParams.z;
+	params.rampStartOverRampDiff = cbVoxelFog.vfHeightDensityRampParams.w;
+
+	params.farDistTopLeft = cbVoxelFog.vfDistanceParams.x;
+	params.farDistTopCenter = cbVoxelFog.vfDistanceParams.y;
+	params.farDistCenterLeft = cbVoxelFog.vfDistanceParams.z;
+	params.farDistCenter = cbVoxelFog.vfDistanceParams.w;
+
+#if %_RT_VOLUMETRIC_FOG
+	params.globalProbeColor0 = cbVoxelFog.vfGlobalEnvProbeParams0.xyz;
+	params.globalProbeAttenuation0 = cbVoxelFog.vfGlobalEnvProbeParams0.w;
+
+	params.globalProbeColor1 = cbVoxelFog.vfGlobalEnvProbeParams1.xyz;
+	params.globalProbeAttenuation1 = cbVoxelFog.vfGlobalEnvProbeParams1.w;
+#endif
+
+	params.timeParams.x = CV_AnimGenParams.z;
+	params.timeParams.y = CV_AnimGenParams.z * 0.5f;
+	params.timeParams.z = CV_AnimGenParams.y;
+	params.timeParams.w = CV_AnimGenParams.w;
+
+	return params;
+}
+
+VolumetricFogSampling GetVolumetricFogSampling()
+{
+	VolumetricFogSampling vfs;
+
+	vfs.volumetricFogTex = Fwd_volFogTex;
+	vfs.globalEnvProbeTex0 = Fwd_volFogEnvTex0;
+	vfs.globalEnvProbeTex1 = Fwd_volFogEnvTex1;
+	vfs.trilinearClampSState = ssMaterialTrilinearClamp;
+
+	return vfs;
+}
+
+void Fwd_ApplyFog(in float3 worldPos, in float3 cameraToWorldPos, in float4 WPos, inout float3 color)
+{
+#if %_RT_FOG
+	#if %_RT_VOLUMETRIC_FOG
+		SVolumetricFogParams params = GetVolumetricFogParams();
+		VolumetricFogSampling vfs = GetVolumetricFogSampling();
+		const half4 globalFogColor = GetVolumetricFogAnalyticalColor(params, vfs, cameraToWorldPos, length(cameraToWorldPos));
+		VolumetricFogTexcoord vtc = GetVolumetricFogTexcoordParamByScreenPos(params, WPos.xyzw);
+		const float4 vf = GetVolumetricFogValue(vfs, vtc);
+		ApplyVolumetricFog(params, vf, globalFogColor, vtc, color.rgb);
+	#else
+		SFogParams params = GetFogParams();
+		half4 localFogColor = GetVolumetricFogColor(params, worldPos, cameraToWorldPos);
+		color.xyz = lerp(localFogColor.xyz , color.xyz, saturate(localFogColor.w));
+	#endif
+#endif
+}
+
+float4 Fwd_GetLocalFogColor(in float3 worldPos, in float3 cameraToWorldPos)
+{
+	float4 localFogColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+#if %_RT_FOG
+	#if %_RT_VOLUMETRIC_FOG
+		SVolumetricFogParams params = GetVolumetricFogParams();
+		VolumetricFogSampling vfs = GetVolumetricFogSampling();
+		localFogColor = GetVolumetricFogAnalyticalColor(params, vfs, cameraToWorldPos, length(cameraToWorldPos)).xyzw;
+	#else
+		SFogParams params = GetFogParams();
+		localFogColor = GetVolumetricFogColor(params, worldPos, cameraToWorldPos);
+	#endif
+#endif
+
+	return localFogColor;
+}
+
+void Fwd_ApplyFog(in float4 localFogColor, in float4 WPos, inout float3 color)
+{
+#if %_RT_FOG
+	#if %_RT_VOLUMETRIC_FOG
+		SVolumetricFogParams params = GetVolumetricFogParams();
+		VolumetricFogSampling vfs = GetVolumetricFogSampling();
+		VolumetricFogTexcoord vtc = GetVolumetricFogTexcoordParamByScreenPos(params, WPos.xyzw);
+		float4 vf = GetVolumetricFogValue(vfs, vtc);
+		ApplyVolumetricFog(params, vf, localFogColor, vtc, color.rgb);
+	#else
+		color.xyz = lerp(localFogColor.xyz, color.xyz, saturate(localFogColor.w));
+	#endif
+#endif
+}
+
+void Fwd_StandardOpaqueShading(in MaterialAttribsCommon commonAttribs, inout ForwardShadingAttribs fwdAttribs, inout half3 diffuseAcc, inout half3 specularAcc, bool bSunShadows = true)
+{
+	fwdAttribs.normal = commonAttribs.NormalWorld;
+	fwdAttribs.normalSpecProbe = fwdAttribs.normal;
+	fwdAttribs.reflectance = commonAttribs.Reflectance;
+	fwdAttribs.albedo = commonAttribs.Albedo;
+	fwdAttribs.smoothness = commonAttribs.Smoothness;
+    fwdAttribs.areaAttribs = (AreaLightShadingAttribs) 0; // will be filled out by TiledForwardShading
+	
+	// Sun shading
+	{
+		float shadowMask = 0;
+	#if !%_RT_SECONDARY_VIEW
+		if (bSunShadows)
+			shadowMask = Fwd_SunShadowMask.Load(int4(fwdAttribs.screenUV * CV_ScreenSize.xy, 0, 0)).r;
+	#endif
+		
+		ForwardLightParams lightParams;
+		lightParams.type = LIGHT_TYPE_SUN;
+		lightParams.lightVec = CV_SunLightDir.xyz;
+		lightParams.illuminance = CV_SunColor.xyz * (1 - shadowMask);
+		Callback_ShadingDirect(fwdAttribs, lightParams, diffuseAcc, specularAcc);
+  }
+	
+#if %_RT_SECONDARY_VIEW	
+	// Global environment probe
+	{
+		diffuseAcc += Fwd_GlobalProbe.SampleLevel(ssMaterialTrilinear, fwdAttribs.normal, 8);
+		float3 viewVec = normalize(-fwdAttribs.worldPos);
+		float NdotV = saturate(dot(viewVec, fwdAttribs.normal));
+		specularAcc += GetEnvironmentCMap(Fwd_GlobalProbe, ssMaterialTrilinearClamp, reflect(-viewVec, fwdAttribs.normal), fwdAttribs.smoothness) * GetEnvmapFresnel(fwdAttribs.reflectance, fwdAttribs.smoothness, NdotV);
+	}
+#endif
+	
+#if %_RT_TILED_SHADING
+	TiledForwardShading(fwdAttribs, diffuseAcc, specularAcc, ssFwdBilinearWrap, ssFwdComparison, true, true, true, false, true);
+#endif
+
+	// Apply albedo (using simple energy conservation between specular and diffuse)
+	diffuseAcc *= fwdAttribs.albedo * saturate(1 - GetLuminance(fwdAttribs.reflectance));
+}

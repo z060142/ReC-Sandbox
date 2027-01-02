@@ -284,6 +284,25 @@ public:
 	DeclareStaticConstIntCVar(CV_r_ShadowMapsUpdate, 1);
 	DeclareStaticConstIntCVar(CV_r_ShadowGenDepthClip, 1);
 	static int   CV_r_ShadowsCache;
+	static int   CV_r_ShadowsPerObjectForward;   // forward shaders (MmdFlat) also sample other casters' per-object sun maps
+	static float CV_mmd_ShadeStrength;           // MmdShade overrides, negative = material value
+	static int   CV_mmd_ToonShade;
+	static int   CV_mmd_ShadeSelfShadow;
+	static int   CV_mmd_ShadeMode;              // MmdShade shade mode override, negative = material value
+	static float CV_mmd_StatDepth;              // statistical shade controls, below -9 = material value
+	static float CV_mmd_StatSaturation;
+	static float CV_mmd_StatHue;
+	static float CV_mmd_FaceShape;              // face proxy-normal strength, negative = material value
+	static float CV_mmd_FaceSelfGap;            // MmdShade own-map tunables (cbMmdToonLight.Tune)
+	static float CV_mmd_SelfShadowLit;
+	static float CV_mmd_SelfShadowDark;
+	static float CV_mmd_SelfShadowSmooth;
+	static int   CV_mmd_HairShadow;             // hair shadow route (cbMmdToonLight.Info.y)
+	static float CV_mmd_HairShadowWidth;        // screen-space hair shadow band width, metres (Info.z)
+	static int   CV_mmd_HairShadowDebug;        // hair shadow debug views (Info.w)
+	static int   CV_mmd_RimMethod;              // back light rim method 0 light dir, 1 normal dir (cbMmdToonLight.Ext.y)
+	static int   CV_mmd_RimDebug;               // back light rim debug view (Ext.z)
+	static float CV_mmd_EyeShade;               // MmdShade Eye Shade override (Ext.w), below 0 = material
 	static int   CV_r_ShadowsCacheFormat;
 	static int   CV_r_ShadowsNearestMapResolution;
 	static int   CV_r_ShadowsScreenSpace;

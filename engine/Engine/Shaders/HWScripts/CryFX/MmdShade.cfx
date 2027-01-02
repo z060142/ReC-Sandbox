@@ -1,0 +1,1281 @@
+// MmdShade - shaded MMD characters (CryMMD): MmdFlat's "texture colour on screen" on the lit side, and on the shade
+// side a shade colour derived from the texture colour by a rule measured on anime illustrations.
+//
+// The rule's colours can be explored with Code/CryPlugins/CryMMD/docs/shade-colour-viewer.html.
+// MmdFlat (the unlit look) is a separate shader and is not changed by this one.
+//
+// What it does
+// - Display-referred like MmdFlat: the colour is decided as a display-linear target (lit = the texel, shade = the rule's
+//   shade colour of the texel) and turned into the HDR scene value the stock tone mapper maps back onto it, at the live
+//   exposure (MmdDisplayToScene, a copy of MmdFlat's live path). Fog and volumetric fog are applied in HDR here; depth of
+//   field, motion blur and TAA act on it in the pipeline.
+// - One ramp per pixel, base -> shade -> deep shade (the rule applied to the shade), position t in 0..2, interpolated in
+//   OKLab, so every in-between colour is a clean mix of the two painted colours (no grey midpoint).
+// - Shade Mode 0 (toon): a two-tone terminator of N.L. Self Shadow 1 multiplies the own-map visibility into the light term
+//   before ONE threshold, so the terminator and the self-shadow edge are one contour; Self Shadow 2 thresholds it on its own
+//   and the darkest wins. Cast shadows of other objects are thresholded with a derivative-width edge.
+//   Shade Mode 1 (natural): wrapped N.L times the soft shadow visibility (cascades, other characters' maps, own map) drives
+//   the same ramp continuously; Natural Softness sets how wide the transition is.
+// - Own map: a wide light-space kernel (Self Shadow Smooth, metres) then the threshold, so hair shadows on the face
+//   come out as rounded drawn shapes (the field is remapped so thin strands drop out, then cut); each tap is compared at the
+//   receiver's plane so the wide kernel does not shadow sloped skin with itself; face pixels ignore own-map occluders within
+//   mmd_FaceSelfGap (default 0). The face skin does not shadow itself because the shadow-gen pass pushes face-skin
+//   vertices 4 cm away from the light (MmdShadowGenPass.cfi, MMD_FACE_CASTER_PUSH) - it is told apart by what it is (the
+//   converter's face data), not by distance, so bangs and side locks shadow the face however close they hang. The remap
+//   (mmd_SelfShadowLit / Dark, 0.8 / 0.5) keeps strands close together as one merged shape. The face still casts on the
+//   ground and on others (4 cm further along the light).
+//   (mmd_HairShadow 1, default): the own map is low-passed properly before the threshold (MmdOwnMapField: every texel within
+//   the radius, smooth weights) instead of 49 sparse taps - the speckle / torn edges were the sparse taps aliasing on a 0.8 mm
+//   map; the map is 1024 now (mmd_PerObjectShadowSize, ~1.6 mm texels), so the 7-texel field reaches ~1.1 cm and strands merge.
+//   mmd_HairShadow 2 = experimental screen-space band toward the key (MmdHairBand); 0 = the older sparse kernel.
+// - Face shape: the converter bakes, for face-skin vertices of MmdShade models, a head-ellipsoid proxy normal into the
+//   vertex colour (RG = proxy in the vertex's tangent frame, B = 1 - under-chin bias, A = 1 - face weight; white = none).
+//   Face Shape blends the mesh normal toward it (nose and other protrusions keep the mesh normal: weight baked), Face Light
+//   Flatten removes the light's vertical component (character up axis) on the face, Face Chin Bias shades the upper neck under the
+//   chin (face skin never takes it; jaw and chin keep the proxy down to the neck seam).
+// - Colour: Stat Depth / Stat Saturation / Stat Hue move the shade inside the measured spread of painted shades
+//   (0 = the rule, +-1 = the 10th / 90th percentile side); Dark Fade turns the hue / chroma shift into plain darkening for
+//   dark base colours (the rule was worse there).
+// - Light Follow Camera: N.L uses a key light fixed to the camera's horizontal heading (slightly left, about 22 deg above,
+//   from the front) instead of the sun; shadows keep the real sun.
+// - MMD Toon Light (CryMMD component, cbMmdToonLight of ForwardShading.cfi): lights that only
+//   move the light value, never add colour. The key replaces the sun direction of N.L and Face Light Flatten (world, or in the
+//   camera-yaw frame; it wins over Light Follow Camera); its global overrides arrive through the same codes as the cvars.
+//   Up to 4 point modifiers: Fill pushes the light value toward lit, Cut toward shade, before the threshold / ramp (the toon
+//   edge stays a threshold edge, natural stays smooth); Fill is applied after the shadows are combined, so it opens cast and
+//   self shadows. With no toon light everything is as before.
+//   Area modifiers (a rectangle: distance to it, wrapped N.L toward its closest point), the Soften action (the toon
+//   transition / hair-shadow edge / natural gradient widened about the same threshold inside the influence), and the back light:
+//   a rim after the lit / shade decision, not blocked by shadows, from a depth step Width pixels toward the light on the screen
+//   (MmdRim; the one toon light that adds colour: the colour under it lifted, or a custom colour; optional bloom boost).
+// - Eyes: eye parts carry (converter, vertex colour, decoded in MmdShadeVS) one fixed point and normal per
+//   eye; the light value of a whole eye - N.L, sun / other characters' shadows, own map - is taken once at that point with wide
+//   transitions and scaled by Eye Shade (MmdEye.cfi, cvar mmd_EyeShade), so no terminator or hair-shadow edge crosses an eye. Eye
+//   parts and lashes / lid lines around the eyes are out of the own shadow map (MmdShadowGenPass.cfi).
+// - mmd_ShadeMode 3 (debug): the scene linear depth (t32) around the pixel toward the key / sun in screen space - R a
+//   depth-difference rim (a farther surface a few pixels toward the light), G = 1 where the depth buffer holds this pixel's own
+//   surface (within 2 cm), B 0.
+// - Shade Tint (optional): a hand-authored shade colour as a multiplier of the texel; Shade Tint Amount blends toward it.
+// - Global A/B overrides (renderer cvars mmd_ShadeStrength, mmd_ToonShade, mmd_ShadeSelfShadow, mmd_ShadeMode, mmd_StatDepth,
+//   mmd_StatSaturation, mmd_StatHue, mmd_FaceShape) reach the shader through cbPerObjectShadows.Info.yzw / .Mmd.
+// - Outlines: the Inside line is drawn here (MmdOutline.cfi, as MmdFlat); the Outside hull is MmdFlat %MMD_HULL drawn
+//   with this material's resources (the MMD Model component treats MmdShade like MmdFlat).
+// - Casts shadows (stock shadow-gen pass) and writes depth / normals / velocity in the G-buffer pass (ForceZpass).
+
+#include "Common.cfi"
+#include "ShadowCommon.cfi"
+
+#define MMD_BAND_JUMP 0.005
+#define MMD_EYE_EDGE 0.12
+#define MMD_EYE_CAST_EDGE 0.25
+#define MMD_EYE_SELF_RADIUS 0.01
+#define MMD_EYE_SHADE_K 1.0
+#define MMD_EYE_LOOKUP_OFFSET 0.005
+#define MMD_EYE_SELF_EDGE 0.175
+
+float Script : STANDARDSGLOBAL
+<
+	string Script =
+		"Public;"
+		"SupportsAttrInstancing;"
+		"ForceZpass;"
+		"ForceTransPass;"
+		"ShaderDrawType = Light;"
+		"ShaderType = General;"
+>;
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct CustomForwardShadingAttribs
+{
+};
+
+#include "ShadeLib.cfi"
+#include "VertexLib.cfi"
+#include "MmdOutline.cfi"
+#include "MmdEye.cfi"
+
+//////////////////////////////// Tweakables ////////////////
+
+float ShadeStrength
+<
+	register = REG_PM_PARAM_0.x;
+	string UIName = "Shade Strength";
+	string UIHelp = "K: 0 = the shade is the texture colour darkened (same hue and chroma ratio), 1 = the measured shade colour rule, above 1 = its hue / chroma shift exaggerated (default 1.8, picked by eye). Overridden by mmd_ShadeStrength when it is 0 or more";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 3.0; float UIStep = 0.05;
+> = 1.8;
+
+float ShadowStrength
+<
+	register = REG_PM_PARAM_0.y;
+	string UIName = "Shadow Strength";
+	string UIHelp = "How far a cast or self shadow moves the colour along the ramp (0 = shadows ignored, 1 = to the shade colour)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+float ShadeDepth
+<
+	register = REG_PM_PARAM_0.z;
+	string UIName = "Shade Depth";
+	string UIHelp = "Hand override: scales how far the shade is from the texture colour (1 = as the statistics give it; 0 = no shade; 2 = twice as far). Use Stat Depth to stay inside the measured range";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 3.0; float UIStep = 0.05;
+> = 1.0;
+
+float ShadeTintAmount
+<
+	register = REG_PM_PARAM_0.w;
+	string UIName = "Shade Tint Amount";
+	string UIHelp = "0 = the rule's shade colour; 1 = the hand-authored Shade Tint instead (texture colour x Shade Tint)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.0;
+
+float4 ShadeTint
+<
+	register = REG_PM_PARAM_1;
+	string UIName = "Shade Tint";
+	string UIHelp = "Hand-authored shade: display-referred multiplier of the texture colour on the shade side, used by Shade Tint Amount";
+	string UIWidget = "color";
+> = {0.7, 0.62, 0.68, 1.0};
+
+float ToonShade
+<
+	register = REG_PM_PARAM_2.x;
+	string UIName = "Toon Shade";
+	string UIHelp = "1 = shade from N.L (toon terminator or the natural gradient); 0 = only cast / self shadows shade. Overridden by mmd_ToonShade when it is 0 or more";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 1.0;
+> = 1.0;
+
+float ToonThreshold
+<
+	register = REG_PM_PARAM_2.y;
+	string UIName = "Toon Threshold";
+	string UIHelp = "N.L where the shade begins (0 = the geometric terminator; higher = more of the surface in shade)";
+	string UIWidget = "slider";
+	float UIMin = -1.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.0;
+
+float ToonSoftness
+<
+	register = REG_PM_PARAM_2.z;
+	string UIName = "Toon Softness";
+	string UIHelp = "Half width of the terminator in N.L (at least one pixel: the edge is antialiased)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 0.5; float UIStep = 0.005;
+> = 0.03;
+
+float StatSaturation
+<
+	register = REG_PM_PARAM_2.w;
+	string UIName = "Stat Saturation";
+	string UIHelp = "Shade chroma along the base hue as a position in the measured spread of painted shades: 0 = the rule (median), +1 = the more saturated 10 percent, -1 = the less saturated 10 percent (beyond 1 extrapolated). Overridden by mmd_StatSaturation";
+	string UIWidget = "slider";
+	float UIMin = -2.0; float UIMax = 2.0; float UIStep = 0.05;
+> = 0.0;
+
+float StatHue
+<
+	register = REG_PM_PARAM_3.x;
+	string UIName = "Stat Hue";
+	string UIHelp = "Shade hue turn as a position in the measured spread: 0 = the rule, +1 / -1 = the 10 percent turned furthest toward the larger / smaller OKLab hue angle. Overridden by mmd_StatHue";
+	string UIWidget = "slider";
+	float UIMin = -2.0; float UIMax = 2.0; float UIStep = 0.05;
+> = 0.0;
+
+float SelfShadow
+<
+	register = REG_PM_PARAM_3.y;
+	string UIName = "Self Shadow";
+	string UIHelp = "The character's own sun shadow map (hair on the face, an arm on the body): 0 = off (only other objects), 1 = on, one threshold shared with the terminator (no seam), 2 = on, own threshold, darkest wins. Overridden by mmd_ShadeSelfShadow when it is 0 or more";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 2.0; float UIStep = 1.0;
+> = 1.0;
+
+float SelfShadowOffset
+<
+	register = REG_PM_PARAM_3.z;
+	string UIName = "Self Shadow Normal Offset";
+	string UIHelp = "Metres the self-shadow lookup moves out along the surface normal (against acne on faces and the terminator)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 0.1; float UIStep = 0.001;
+> = 0.02;
+
+float ShadowSharpness
+<
+	register = REG_PM_PARAM_3.w;
+	string UIName = "Shadow Sharpness";
+	string UIHelp = "Toon mode: 0 = cast / self shadows with the shadow map's soft penumbra; 1 = cut at half visibility with an antialiased edge (cel look)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+float CastShadowDepth
+<
+	register = REG_PM_PARAM_4.x;
+	string UIName = "Cast Shadow Depth";
+	string UIHelp = "Cast and self shadows go this far past the shade toward the deep shade (the rule applied twice): 0 = same as the shade side";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.0;
+
+float ShadeMode
+<
+	register = REG_PM_PARAM_4.y;
+	string UIName = "Shade Mode";
+	string UIHelp = "0 = toon (two-tone terminator, cut shadows); 1 = natural (wrapped N.L and soft shadows drive the shade colour ramp continuously). Overridden by mmd_ShadeMode";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 1.0;
+> = 0.0;
+
+float SelfShadowSmooth
+<
+	register = REG_PM_PARAM_4.z;
+	string UIName = "Self Shadow Smooth";
+	string UIHelp = "Radius in metres of the light-space kernel over the own shadow map before the threshold: larger = rounder, simpler hair shadows, strands close together merge (default 0.03; the smooth field takes at most 7 own-map texels, about 1.1 cm at the default 1024 map); 0 = one tap. Overridden by mmd_SelfShadowSmooth";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 0.05; float UIStep = 0.001;
+> = 0.03;
+
+float FaceShape
+<
+	register = REG_PM_PARAM_4.w;
+	string UIName = "Face Shape";
+	string UIHelp = "Blend of the face's mesh normals toward the head-ellipsoid normals the converter baked (0 = mesh normals, 1 = ellipsoid; the nose keeps its own). Needs a model converted for MmdShade. Overridden by mmd_FaceShape";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+float FaceLightFlatten
+<
+	register = REG_PM_PARAM_5.x;
+	string UIName = "Face Light Flatten";
+	string UIHelp = "On the face, removes this much of the light's vertical component (character up axis): 1 = only the light's side angle shades the face, as in anime face shading";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.5;
+
+float FaceChinBias
+<
+	register = REG_PM_PARAM_5.y;
+	string UIName = "Face Chin Bias";
+	string UIHelp = "Lowers N.L on the upper neck under the chin (converter data; not on the face skin), so the neck takes a drawn-looking shade below the jaw for most light directions";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 2.0; float UIStep = 0.01;
+> = 0.6;
+
+float DarkFade
+<
+	register = REG_PM_PARAM_5.z;
+	string UIName = "Dark Fade";
+	string UIHelp = "1 = the rule's hue / chroma shift fades into plain darkening for dark base colours (OKLab L below about 0.5), where the rule looked worse; 0 = the rule everywhere";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+float NaturalWrap
+<
+	register = REG_PM_PARAM_5.w;
+	string UIName = "Natural Wrap";
+	string UIHelp = "Natural mode: light wrap (0 = Lambert, 1 = half Lambert: light reaches round to the back)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.5;
+
+float NaturalSoftness
+<
+	register = REG_PM_PARAM_6.x;
+	string UIName = "Natural Softness";
+	string UIHelp = "Natural mode: width of the transition in light units (small = tighter, almost toon; 1 = the whole wrapped gradient)";
+	string UIWidget = "slider";
+	float UIMin = 0.05; float UIMax = 1.0; float UIStep = 0.01;
+> = 0.6;
+
+float LightFollowCamera
+<
+	register = REG_PM_PARAM_6.y;
+	string UIName = "Light Follow Camera";
+	string UIHelp = "1 = the shading light is a key light fixed to the camera's horizontal heading (slightly left, about 22 degrees above, from the front); shadows keep the sun";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 1.0;
+> = 0.0;
+
+float StatDepth
+<
+	register = REG_PM_PARAM_6.z;
+	string UIName = "Stat Depth";
+	string UIHelp = "Shade lightness as a position in the measured spread of painted shades: 0 = the rule (median), +1 = the darker 10 percent, -1 = the lighter 10 percent (beyond 1 extrapolated). Overridden by mmd_StatDepth";
+	string UIWidget = "slider";
+	float UIMin = -2.0; float UIMax = 2.0; float UIStep = 0.05;
+> = 1.0;
+
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "ForwardShading.cfi"
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// The stock display chain (HDRPostProcess.cfx FilmMapping, non-scene-referred branch) and its inverse, live constants
+// only. A copy of MmdFlat.cfx's functions of the same purpose (MmdFlat is left untouched); keep the two in step.
+
+struct MmdToneMap
+{
+	float  exposure;
+	float4 film;        // shoulder, midtones, toe, white point (HDRFilmCurve)
+	float3 balance;     // HDRColorBalance.rgb
+	float  saturation;  // HDRColorBalance.a
+	float3 bloom;       // saturate(HDRBloomColor): blend weight toward the bloom texture
+};
+
+float3 MmdHableInverse(float3 y, float4 film)
+{
+	const float A = 0.22 * film.x, B = 0.3 * film.y, C = 0.1, D = 0.2, E = 0.01 * film.z, F = 0.3;
+	const float3 yp = min(max(y, 0) + E / F, 0.9999);
+	const float3 a = A * (1 - yp);
+	const float3 b = B * (C - yp);
+	const float3 c = D * (E - yp * F);
+	return max((-b + sqrt(max(b * b - 4 * a * c, 0))) / (2 * a), 0);
+}
+
+float3 MmdHable(float3 x, float4 film)
+{
+	const float A = 0.22 * film.x, B = 0.3 * film.y, C = 0.1, D = 0.2, E = 0.01 * film.z, F = 0.3;
+	return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+}
+
+#define LIGHT_UNIT_SCALE_MMD 10000.0f
+
+float MmdExposureFromLum(float2 vAdaptedLum, bool bKrawczyk, float4 window)
+{
+	if (bKrawczyk)
+	{
+		const float fSceneKey = 1.03 - 2.0 / (2.0 + log2(vAdaptedLum.x + 1.0));
+		return clamp(fSceneKey / max(vAdaptedLum.x, 1e-6), window.y, window.z);
+	}
+
+	float EV100 = log2(max(vAdaptedLum.y, 1e-9) * LIGHT_UNIT_SCALE_MMD * 100.0 / 330.0);
+	EV100 -= ((clamp(log10(vAdaptedLum.y * LIGHT_UNIT_SCALE_MMD + 1), 0.1, 5.2) - 3.0) / 2.0) * window.z;
+	EV100 = clamp(EV100, window.x, window.y);
+	return (LIGHT_UNIT_SCALE_MMD / 1.2f) * rcp(exp2(EV100));
+}
+
+MmdToneMap MmdGetToneMap()
+{
+	MmdToneMap t;
+	t.film       = cbToneMap.FilmCurve;
+	t.balance    = cbToneMap.ColorBalance.rgb;
+	t.saturation = cbToneMap.ColorBalance.a;
+	t.bloom      = saturate(cbToneMap.BloomColor.rgb);
+	t.exposure   = 1;
+	if (cbToneMap.Mode.z > 0.5)
+		t.exposure = MmdExposureFromLum(Fwd_AdaptedLum.Load(int3(0, 0, 0)).xy, cbToneMap.Mode.x > 1.5, cbToneMap.EyeAdaptation);
+	t.exposure = max(t.exposure, 1e-4);
+	return t;
+}
+
+float3 MmdDisplayToScene(float3 target, MmdToneMap t)
+{
+	const float3 hW = MmdHable(t.film.www, t.film);
+	const float3 graded = MmdHableInverse(saturate(target) * hW, t.film);
+	const float3 balanced = graded / (t.exposure * max(t.balance, 1e-3));
+	const float lum = GetWorkingLuminance(balanced);
+	const float3 scene = lum + (balanced - lum) / max(t.saturation, 1e-3);
+	return max(scene, 0) / max(1 - t.bloom, 0.5);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// OKLab (B. Ottosson 2020) from / to LINEAR sRGB - the display-linear target the texel gives here.
+
+float3 MmdLinToOklab(float3 c)
+{
+	const float3 lms = float3(
+		0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b,
+		0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b,
+		0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b);
+	const float3 q = sign(lms) * pow(abs(lms), 1.0 / 3.0);
+	return float3(
+		0.2104542553 * q.x + 0.7936177850 * q.y - 0.0040720468 * q.z,
+		1.9779984951 * q.x - 2.4285922050 * q.y + 0.4505937099 * q.z,
+		0.0259040371 * q.x + 0.7827717662 * q.y - 0.8086757660 * q.z);
+}
+
+float3 MmdOklabToLinRaw(float3 lab)
+{
+	const float3 q = float3(
+		lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z,
+		lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z,
+		lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z);
+	const float3 lms = q * q * q;
+	return float3(
+		 4.0767416621 * lms.x - 3.3077115913 * lms.y + 0.2309699292 * lms.z,
+		-1.2684380046 * lms.x + 2.6097574011 * lms.y - 0.3413193965 * lms.z,
+		-0.0041960863 * lms.x - 0.7034186147 * lms.y + 1.7076147010 * lms.z);
+}
+
+// Back to linear sRGB inside the gamut: lightness clamped to 0..1, then chroma reduced at constant L and hue until the
+// colour fits (bisection, as the viewer Code/CryPlugins/CryMMD/docs/shade-colour-viewer.html does). Hue and lightness are
+// what the rule is about; plain per-channel clipping would shift both.
+float3 MmdOklabToLin(float3 lab)
+{
+	lab.x = saturate(lab.x);
+	float3 c = MmdOklabToLinRaw(lab);
+	if (all(c >= -0.0005) && all(c <= 1.0005))
+		return saturate(c);
+	float lo = 0, hi = 1;
+	[unroll] for (int i = 0; i < 10; ++i)
+	{
+		const float m = 0.5 * (lo + hi);
+		const float3 t = MmdOklabToLinRaw(float3(lab.x, lab.yz * m));
+		if (all(t >= -0.0005) && all(t <= 1.0005))
+			lo = m;
+		else
+			hi = m;
+	}
+	return saturate(MmdOklabToLinRaw(float3(lab.x, lab.yz * lo)));
+}
+
+
+// The shade colour rule, base colour in OKLab:
+//   C = |ab|, r = 0.7105 + 0.1938 L + 0.1158 C (lightness ratio), s = 0.4692 + 0.8193 L (chroma scale),
+//   rule ab = s ab + (-0.0061 + 0.0200 L, -0.0020 - 0.0057 L); plain darkening = (rL, r a, r b).
+// the statistical controls move the shade inside the measured spread of the 527 accepted pairs around the rule
+// (colour_spread.py): stat.x Stat Depth on the lightness ratio (p10 / p90 of the residual: -0.094 / +0.075 per unit), stat.y
+// Stat Saturation along the base hue (+0.0252 / -0.0183), stat.z Stat Hue across it (+0.0108 / -0.0182); the last two fade
+// out for near-neutral bases (no hue). depth (Shade Depth, hand override) scales the distance from the base; K blends ab from
+// plain darkening (0) to the rule (1) and beyond; chromaK scales the stat hue / chroma offsets (Dark Fade).
+struct MmdShadeParams
+{
+	float  K;
+	float  chromaK;
+	float  depth;
+	float3 stat;
+};
+
+float3 MmdShadeRule(float3 lab, MmdShadeParams sp)
+{
+	const float L = lab.x;
+	const float C = length(lab.yz);
+	const float d = sp.stat.x;
+	const float r = clamp(min(0.7105 + 0.1938 * L + 0.1158 * C, 1.0) - (d >= 0 ? 0.094 : 0.075) * d, 0.05, 1.0);
+	const float rd = max(1.0 - sp.depth * (1.0 - r), 0.0);
+	const float s = 0.4692 + 0.8193 * L;
+	const float2 ruleAB = s * lab.yz + float2(-0.0061 + 0.0200 * L, -0.0020 - 0.0057 * L);
+	const float2 ruleD = lab.yz + sp.depth * (ruleAB - lab.yz);
+	const float2 plainAB = lab.yz * rd;
+	float2 ab = plainAB + sp.K * (ruleD - plainAB);
+	const float2 u = lab.yz / max(C, 1e-5);
+	const float2 perp = float2(-u.y, u.x);
+	const float c = sp.stat.y, h = sp.stat.z;
+	ab += sp.chromaK * saturate(C / 0.02) * ((c >= 0 ? 0.0252 : 0.0183) * c * u + (h >= 0 ? 0.0108 : 0.0182) * h * perp);
+	return float3(L * rd, ab);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Vertex colour data of the converter (face shape), white = none: RG proxy normal in the tangent frame, B = 1 - chin bias,
+// A = 1 - face weight. The colour reaches the pixel shader next to the stock interpolants.
+// eyes: an eye vertex (B < 255 and A < 255 - no face colour has both) packs the offset to its eye's fixed point and the eye's
+// normal in the tangent frame (FaceShape.h EyeColor). The vertex shader decodes it into world space, so every vertex of one eye
+// hands the same point and normal to the pixel shader, and passes white on as the colour (no face data on eyes).
+
+struct MmdShadeV2F
+{
+	vert2FragGeneral g;
+	float4 Color : COLOR0;
+	float4 EyeP  : TEXCOORDN;   // xyz eye point (world, relative to the camera) x w, w 1 = eye part (the pixel shader divides by w)
+	float4 EyeN  : TEXCOORDN;   // xyz eye normal (world), w 1 = found by place (an eye white in a face material)
+};
+
+// true when the vertex colour carries eye data
+bool MmdIsEyeColor(float4 c)
+{
+	return c.b < 254.5 / 255.0 && c.a < 254.5 / 255.0;
+}
+
+void MmdDecodeEye(float4 c, out float3 offsetT, out float3 normalT, out float placed)
+{
+	const uint4 q = (uint4)(c * 255.0 + 0.5);
+	// no modulo operator here (the FX preprocessor reads a percent sign as a flag)
+	const uint v = ((q.g * 256 + q.r) * 255 + q.b) * 255 + q.a;
+	const uint n = v - (v / 16200) * 16200, o = v / 16200;
+	const uint n8 = n >= 8100 ? n - 8100 : n;
+	placed = n >= 8100 ? 1.0 : 0.0;
+	const uint nx = n8 / 90, ny = n8 - nx * 90;
+	const uint ox = o / 4096, oy = (o / 64) - ox * 64, oz = o - (o / 64) * 64;
+	offsetT = (float3(ox, oy, oz) / 63.0 * 2.0 - 1.0) * 0.06;   // kEyeOffsetRange
+	float3 f = float3(float2(nx, ny) / 89.0 * 2.0 - 1.0, 0);
+	f.z = 1 - abs(f.x) - abs(f.y);
+	const float k = saturate(-f.z);
+	f.xy += f.xy >= 0 ? -k : k;
+	normalT = normalize(f);
+}
+
+MmdShadeV2F MmdShadeVS(app2vertGeneral IN)
+{
+	MmdShadeV2F OUT = (MmdShadeV2F)0;
+	streamPos vertPassPos = (streamPos)0;
+	vs_shared_output(IN, OUT.g, vertPassPos, false);
+	OUT.Color = vertPassPos.Color;
+	[branch] if (MmdIsEyeColor(vertPassPos.Color))
+	{
+		float3 o, n;
+		float  placed;
+		MmdDecodeEye(vertPassPos.Color, o, n, placed);
+		const float3 T = normalize(vertPassPos.ObjToTangentSpace[0]);
+		const float3 B = normalize(vertPassPos.ObjToTangentSpace[1]);
+		const float3 N = normalize(cross(T, B)) * (vertPassPos.Tangent.w < 0 ? -1.0 : 1.0);
+		const float3x3 inst = (float3x3)vertPassPos.InstMatrix;
+		OUT.EyeP = float4(OUT.g.vView.xyz + mul(inst, o.x * T + o.y * B + o.z * N), 1);
+		OUT.EyeN = float4(normalize(mul(inst, n.x * T + n.y * B + n.z * N)), placed);
+		// the colour carried the eye data, not face data: a neutral face datum (proxy = mesh normal, full weight) goes on; the face
+		// path on eye pixels then takes the eye's normal as its proxy (pixel shader) and is blended out by eyeW
+		OUT.Color = float4(0.5, 0.5, 1, 0);
+	}
+	return OUT;
+}
+
+// Own per-object map. MmdOwnMapProj: map position (xy texture, z compare depth) and the screen derivatives the kernel
+// needs, computed outside any branch. MmdOwnMapLit: 7 x 7 bilinear comparison taps over a disc of radiusM metres with tent
+// weights, each tap compared at the receiver's plane (receiver plane depth bias: the depth slope over the map from the
+// screen derivatives, clamped), so a wide kernel does not shadow a sloped surface with itself; gapM metres are added to the
+// compare depth (face pixels: the face's own nose / lids / cheeks within a few cm do not shadow it, hair further away does).
+struct MmdOwnMapSample
+{
+	float4 p;        // xy texture, z compare depth, w texture units per metre
+	float2 zSlope;   // d depth / d texture
+};
+
+MmdOwnMapSample MmdOwnMapProj(int i, float3 worldPos)
+{
+	MmdOwnMapSample o;
+	const float4 prm = cbPerObjectShadows.Params[i];
+	float4 p = mul(cbPerObjectShadows.TexGen[i], float4(worldPos, 1));
+	const float w = p.w;
+	p.xy /= w;
+	p.z = p.z * prm.x - prm.y;
+	const float3 dx = ddx(p.xyz), dy = ddy(p.xyz);
+	// texture units per metre, measured: the map's texture step over the world step between neighbouring pixels (the
+	// larger of the two screen directions, i.e. the direction the surface is least foreshortened in the map)
+	const float3 wx = ddx(worldPos), wy = ddy(worldPos);
+	p.w = max(length(dx.xy) / max(length(wx), 1e-7), length(dy.xy) / max(length(wy), 1e-7));
+	o.p = p;
+	const float det = dx.x * dy.y - dy.x * dx.y;
+	o.zSlope = abs(det) > 1e-14 ? float2(dx.z * dy.y - dy.z * dx.y, dy.z * dx.x - dx.z * dy.x) / det : 0;
+	return o;
+}
+
+// the same projection at a fixed point (an eye's point), no derivatives: texture units per metre from the pixel's own
+// projection (texPerM), no receiver plane (zSlope 0)
+MmdOwnMapSample MmdOwnMapProjAt(int i, float3 worldPos, float texPerM)
+{
+	MmdOwnMapSample o;
+	const float4 prm = cbPerObjectShadows.Params[i];
+	float4 p = mul(cbPerObjectShadows.TexGen[i], float4(worldPos, 1));
+	p.xy /= p.w;
+	p.z = p.z * prm.x - prm.y;
+	p.w = texPerM;
+	o.p = p;
+	o.zSlope = 0;
+	return o;
+}
+
+float MmdOwnMapLit(int i, MmdOwnMapSample s, float radiusM, float gapM)
+{
+	const float4 prm = cbPerObjectShadows.Params[i];
+	const float4 p = s.p;
+	if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1 || p.z > 1)
+		return 1;
+	const float radius = max(radiusM * p.w, prm.z);
+	const float maxCorr = (radiusM * 2 + 0.005) * prm.x;
+	const float zRef = p.z - gapM * prm.x;
+	float lit = 0, wsum = 0;
+	[unroll] for (int y = -3; y <= 3; ++y)
+		[unroll] for (int x = -3; x <= 3; ++x)
+		{
+			const float2 o = float2(x, y) / 3.0 * radius;
+			const float k = saturate(1.0 - length(float2(x, y) / 3.0) * 0.85);
+			const float z = zRef + clamp(dot(s.zSlope, o), -maxCorr, maxCorr);
+			lit += k * Fwd_PerObjShadows.SampleCmpLevelZero(ssFwdComparison, float3(p.xy + o, i), z);
+			wsum += k;
+		}
+	return lit / wsum;
+}
+
+int MmdOwnMapIndex(uint ownId)
+{
+	const int count = (int)cbPerObjectShadows.Info.x;
+	int own = -1;
+	[loop] for (int i = 0; i < count; ++i)
+		if (asuint(cbPerObjectShadows.Params[i].w) == ownId)
+			own = i;
+	return own;
+}
+
+float MmdOver(float code, float materialValue)
+{
+	return code > 0.5 ? code - 10.0 : materialValue;
+}
+
+// Key light fixed to the camera's horizontal heading: slightly left, about 22 degrees above, from the front (toward the light)
+float3 MmdCameraKeyLight()
+{
+	const float3 up = float3(0, 0, 1);
+	float3 fwd = -CV_CameraFrontVector.xyz;
+	fwd = float3(fwd.xy, 0);
+	fwd = dot(fwd, fwd) > 1e-6 ? normalize(fwd) : float3(0, 1, 0);
+	const float3 right = cross(fwd, up);
+	return normalize(-0.1 * right + 0.4 * up - 1.0 * fwd);
+}
+
+// the light for N.L - the MMD Toon Light key (world or camera-yaw frame) when one is active, else the camera key of
+// Light Follow Camera, else the sun
+// a direction given in the camera-yaw frame (x right, y the camera's horizontal heading, z up) in world space
+float3 MmdCameraYawToWorld(float3 k)
+{
+	const float3 up = float3(0, 0, 1);
+	float3 fwd = -CV_CameraFrontVector.xyz;
+	fwd = float3(fwd.xy, 0);
+	fwd = dot(fwd, fwd) > 1e-6 ? normalize(fwd) : float3(0, 1, 0);
+	const float3 right = cross(fwd, up);
+	return normalize(k.x * right + k.y * fwd + k.z * up);
+}
+
+float3 MmdKeyLightDir(bool followCamera)
+{
+	const float4 key = cbMmdToonLight.Key;
+	[branch] if (key.w > 1.5)
+		return MmdCameraYawToWorld(key.xyz);
+	if (key.w > 0.5)
+		return key.xyz;
+	return followCamera ? MmdCameraKeyLight() : CV_SunLightDir.xyz;
+}
+
+// back light (rim), its direction toward the light: world, camera-yaw frame, or opposite of the key (horizontal part turned
+// round, elevation kept: a key from front-left-above gives a back light from behind-right-above)
+float3 MmdBackLightDir(int i, float3 keyL)
+{
+	const float4 bd = cbMmdToonLight.BackDir[i];
+	[branch] if (bd.w > 2.5)
+		return normalize(float3(-keyL.x, -keyL.y, keyL.z));
+	[branch] if (bd.w > 1.5)
+		return MmdCameraYawToWorld(bd.xyz);
+	return bd.xyz;
+}
+
+// back light (rim) from the scene depth (MmdShade is ForceZpass, so linearDepthTex holds the character's
+// own surface in this pass). A pixel is on the rim when a surface clearly farther lies Width pixels away from it along the
+// light's screen direction (method 0, default: the rim lies on the edges facing the light, widest where the edge faces it
+// squarely; works on alpha-tested hair cards and feathers, whose normals say nothing about their outline) or along the surface
+// normal's screen direction masked to the side facing the light (method 1, mmd_RimMethod 1: even width all round on smooth
+// surfaces, but hair cards facing the camera get no rim - chosen against by pictures). Four taps at Width -0.75 .. +0.75 px give the coverage (antialiased inner edge). Inner
+// Edges off: only a step of at least 0.3 m counts (the background, another character, a limb far in front), so hair over the
+// face, the mouth and the eyes get no rim; on: 3 cm. Pixels that are not in the depth pre-pass (alpha-blended sub-materials:
+// the buffer holds the surface behind them) get no rim.
+// x: rim amount 0..1 (coverage x side x strength x face reduce), y coverage, z light-side mask
+float3 MmdRim(int i, float2 pxPos, float dOwn, float3 N, float3 Lb, float faceW)
+{
+	const float4 bp = cbMmdToonLight.BackParams[i];
+	const int    flags = (int)(bp.w + 0.5);
+	const float  far = CV_NearFarClipDist.y;
+	const int2   px = int2(pxPos);
+	const int2   maxPx = int2(CV_ScreenSize.xy) - 1;
+	// own surface in the depth buffer? (no: an alpha-blended pixel; the buffer shows what is behind it)
+	const float  dBuf = linearDepthTex.Load(int3(px, 0)).x * far;
+	const float  onOwn = saturate(1 - (dBuf - dOwn - 0.02) / 0.02);
+	// width: pixels at 1080 lines scaled to this screen, at most 2 cm in the world at this depth
+	const float  pxPerM = 0.5 * CV_ProjMatr[1][1] * CV_ScreenSize.y / max(dOwn, 0.05);
+	const float  widthPx = max(min(bp.x * CV_ScreenSize.y / 1080.0, 0.02 * pxPerM), 0.5);
+	const float3 Lv = mul((float3x3)CV_ViewMatr, Lb);
+	const float2 l2 = float2(Lv.x, -Lv.y);
+	float2 dir;
+	float  side;
+	[branch] if (cbMmdToonLight.Ext.y < 0.5)
+	{
+		dir = dot(l2, l2) > 1e-6 ? normalize(l2) : float2(1, 0);
+		side = saturate(length(l2) * 4);
+	}
+	else
+	{
+		const float3 Nv = mul((float3x3)CV_ViewMatr, N);
+		const float2 n2 = float2(Nv.x, -Nv.y);
+		dir = dot(n2, n2) > 1e-8 ? normalize(n2) : float2(1, 0);
+		side = saturate((dot(N, Lb) + 0.1) / 0.4);
+	}
+	const float th = (flags & 1) ? 0.03 : 0.3;
+	float cover = 0;
+	[unroll] for (int k = 0; k < 4; ++k)
+	{
+		const float2 q = pxPos + dir * (widthPx + (k - 1.5) * 0.5);
+		const float  dq = linearDepthTex.Load(int3(clamp(int2(q), int2(0, 0), maxPx), 0)).x * far;
+		cover += saturate((dq - dOwn - th) / th);
+	}
+	cover *= 0.25 * onOwn;
+	const float amount = cover * side * saturate(bp.y) * (1 - saturate(bp.z) * saturate(faceW));
+	return float3(amount, cover, side);
+}
+
+// the rim colour: rule = the colour under it lifted (OKLab L' = L + 0.5 (1 - L), chroma x 0.6); or the custom colour
+float3 MmdRimColour(int i, float3 under)
+{
+	const int flags = (int)(cbMmdToonLight.BackParams[i].w + 0.5);
+	[branch] if (flags & 4)
+		return saturate(cbMmdToonLight.BackColor[i].rgb);
+	float3 lab = MmdLinToOklab(saturate(under));
+	lab.x += 0.5 * (1 - lab.x);
+	lab.yz *= 0.6;
+	return MmdOklabToLin(lab);
+}
+
+// fill / cut amounts 0..1 of the modifiers at this pixel (each: strength x pow(1 - d / radius, falloff), times a
+// wrapped N.L toward the light as far as Use Normal says); several combine as 1 - product(1 - a).
+// Area modifiers (shape 1): d = distance to the closest point of the rectangle (centre PosRadius.xyz, AxisU / AxisV unit axes
+// with half sizes in w), N.L toward that closest point (a broad wrap: the point slides over the panel as the surface turns), only
+// in front of the panel (ModExt.yzw = the way it faces). Soften (action 2): z = the factor the toon transition width is multiplied
+// by (1 .. Soften Amount, the largest of several).
+float3 MmdToonModifiers(float3 worldPos, float3 N)
+{
+	const int n = (int)cbMmdToonLight.Info.x;
+	float keepFill = 1, keepCut = 1, soften = 1;
+	[loop] for (int i = 0; i < n; ++i)
+	{
+		const float4 pr = cbMmdToonLight.PosRadius[i];
+		const float4 prm = cbMmdToonLight.Params[i];
+		const float  code = prm.w;
+		const float  shape = floor(code / 4.0 + 0.01);
+		const float  action = code - 4.0 * shape;
+		float3 q = pr.xyz;
+		float  front = 1;
+		[branch] if (shape > 0.5)
+		{
+			const float4 u = cbMmdToonLight.AxisU[i], v = cbMmdToonLight.AxisV[i];
+			const float3 rel = worldPos - pr.xyz;
+			q = pr.xyz + clamp(dot(rel, u.xyz), -u.w, u.w) * u.xyz + clamp(dot(rel, v.xyz), -v.w, v.w) * v.xyz;
+			front = smoothstep(-0.02, 0.03, dot(rel, cbMmdToonLight.ModExt[i].yzw));
+		}
+		const float3 d = q - worldPos;
+		const float  dist = length(d);
+		float a = pow(saturate(1 - dist / max(pr.w, 1e-3)), max(prm.y, 0.01)) * front;
+		const float nl = saturate((dot(N, d / max(dist, 1e-4)) + 0.5) / 1.5);
+		a *= lerp(1, nl, saturate(prm.z)) * saturate(prm.x);
+		if (action < 0.5)
+			keepFill *= 1 - a;
+		else if (action < 1.5)
+			keepCut *= 1 - a;
+		else
+			soften = max(soften, lerp(1, max(cbMmdToonLight.ModExt[i].x, 1), a));
+	}
+	return float3(1 - keepFill, 1 - keepCut, soften);
+}
+
+// the light value after the modifiers: fill toward 1 (lit), then cut toward 0 (shade)
+float MmdToonApply(float v, float2 mod)
+{
+	return (v + mod.x * (1 - v)) * (1 - mod.y);
+}
+
+// Face pixels ignore own-map occluders closer than this (metres along the light): the face does not shadow itself.
+// Not a material parameter (the per-material constants are full): cvar mmd_FaceSelfGap (cbMmdToonLight.Tune.x).
+float MmdFaceSelfGap()
+{
+	return max(cbMmdToonLight.Tune.x, 0);
+}
+
+// The smoothed own-map visibility to the self-shadow term: which partial cover by hair becomes shadow (cvars
+// mmd_SelfShadowLit / mmd_SelfShadowDark, cbMmdToonLight.Tune.yz)
+float MmdSelfRemap(float selfVis)
+{
+	const float lit = cbMmdToonLight.Tune.y, dark = cbMmdToonLight.Tune.z;
+	return smoothstep(min(dark, lit - 0.01), lit, selfVis);
+}
+
+// Soften: the same remap widened about its middle by the soften factor (1 = as above), so the hair-shadow edge gets a wider
+// transition without its contour moving
+float MmdSelfRemapSoft(float selfVis, float soften)
+{
+	[branch] if (soften <= 1.001)
+		return MmdSelfRemap(selfVis);
+	const float lit = cbMmdToonLight.Tune.y, dark = min(cbMmdToonLight.Tune.z, lit - 0.01);
+	const float c = 0.5 * (lit + dark), h = 0.5 * (lit - dark) * soften;
+	return smoothstep(c - h, c + h, selfVis);
+}
+
+// hair shadow (cbMmdToonLight.Info: y route mmd_HairShadow, z face band width mmd_HairShadowWidth, w debug view).
+// Route 1 - smooth own-map field: every texel of the own map inside the radius is compared once (8 x 8 GatherCmp tiles of 2 x 2
+// texels around the pixel's texel) and weighted by a smooth compact kernel of its distance, so the field is a real low-pass of
+// the binary map - continuous as the receiver moves, strands closer than the radius merge, holes and blobs smaller than it fade
+// before the threshold. The older sparse kernel (MmdOwnMapLit: 7 x 7 bilinear taps over a 3 cm disc) sampled a 1 mm map every ~10
+// texels: strands 3-5 texels wide were hit or missed per pixel, which drew the speckle and the torn edges.
+// Radius in texels is clamped to what the tiles cover (7); the world radius is Self Shadow Smooth.
+float MmdOwnMapField(int i, MmdOwnMapSample s, float radiusM)
+{
+	const float4 prm = cbPerObjectShadows.Params[i];
+	const float4 p = s.p;
+	if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1 || p.z > 1)
+		return 1;
+	float mapW, mapH, mapN;
+	Fwd_PerObjShadows.GetDimensions(mapW, mapH, mapN);
+	const float2 tc = p.xy * float2(mapW, mapH);                // texel space: texel j has its centre at j + 0.5
+	const float2 base = floor(tc + 0.5);                        // nearest texel corner
+	const float  rt = clamp(radiusM * p.w * mapW, 1.5, 7.0);    // radius in texels
+	const float  invR2 = 1.0 / (rt * rt);
+	const float  maxCorr = (radiusM * 2 + 0.005) * prm.x;
+	const float2 invSize = 1.0 / float2(mapW, mapH);
+	float lit = 0, wsum = 0;
+	[unroll] for (int y = 0; y < 8; ++y)
+		[unroll] for (int x = 0; x < 8; ++x)
+		{
+			const float2 j = base + float2(2 * x - 7, 2 * y - 7);  // corner between texels j-1 and j: the gather's 2 x 2 footprint
+			const float2 uv = j * invSize;
+			const float  z = p.z + clamp(dot(s.zSlope, uv - p.xy), -maxCorr, maxCorr);
+			const float4 g = Fwd_PerObjShadows.GatherCmp(ssFwdComparison, float3(uv, i), z);
+			// gather order: x (u0, v1), y (u1, v1), z (u1, v0), w (u0, v0); u0 / v0 = texel j - 1
+			const float2 d0 = (j - 0.5) - tc, d1 = (j + 0.5) - tc;
+			const float4 r2 = float4(d0.x * d0.x + d1.y * d1.y, d1.x * d1.x + d1.y * d1.y, d1.x * d1.x + d0.y * d0.y, d0.x * d0.x + d0.y * d0.y) * invR2;
+			float4 k = saturate(1 - r2);
+			k *= k;
+			lit += dot(k, g);
+			wsum += dot(k, 1);
+		}
+	return lit / max(wsum, 1e-4);
+}
+
+// Route 2 (experimental, mmd_HairShadow 2) - screen-space hair band (the depth-offset hair shadow of toon shaders): from the face pixel,
+// step toward the key light as projected on the screen, by up to Width metres (scaled to pixels at the pixel's depth, and by how
+// much of the light lies across the view: a light from the camera throws no visible band), and look for a nearer surface in the
+// scene depth. An occluder counts only if the own map holds it (hair, hands, body); face skin is pushed out of the own map
+// (MmdShadowGenPass.cfi), so the nose, the far cheek or the face centre never shadow the face. An occluding layer must
+// also start with a depth jump between two steps (a continuous surface curving toward the camera is not an occluder). Three
+// parallel rays x 8 steps. Follows the fringe contour and the KEY direction (Own Rotation / Follow Camera), which the sun's own map
+// cannot. Verdict by pictures: step artefacts (stripes) at the mouth / teeth and around accessories, little effect where the
+// fringe ends at the eyes - not the default.
+float3 MmdHairBand(float3 worldPos, float3 V, float dOwn, float3 L, float widthM, int own)
+{
+	const float far = CV_NearFarClipDist.y;
+	// the light's direction across the view (world space, perpendicular to the view ray) and the side direction on the screen
+	const float3 Lp = L - dot(L, V) * V;
+	const float  across = length(Lp);
+	const float3 Ld = across > 1e-3 ? Lp / across : float3(0, 0, 1);
+	const float3 Sd = cross(V, Ld);
+	const float  reach = widthM * saturate(across * 1.5);
+	const float  jumpMin = MMD_BAND_JUMP;
+	float occ = 0, occMax = 0, rejected = 0;
+	[unroll] for (int r = -1; r <= 1; ++r)
+	{
+		float dPrev = dOwn, edge = 0, rayMax = 0;
+		[unroll] for (int k = 1; k <= 8; ++k)
+		{
+			const float3 P = worldPos + Ld * (reach * k / 8.0) + Sd * (r * 0.25 * reach);
+			const float4 c = mul(CV_ViewProjMatr, float4(P, 1));
+			const int2   q = int2((float2(c.x, -c.y) / c.w * 0.5 + 0.5) * CV_ScreenSize.xy);
+			float hit = 0;
+			[branch] if (all(q >= 0) && all(q < int2(CV_ScreenSize.xy)))
+			{
+				const float dn = linearDepthTex.Load(int3(q, 0)).x;
+				const float d = dn * far;
+				// an occluding layer starts where the depth jumps nearer between two steps (the fringe's edge); a continuous
+				// surface (the face curving toward the camera: nose, face centre seen from a cheek) does not jump
+				edge = max(edge, saturate((dPrev - d - jumpMin) / jumpMin));
+				dPrev = d;
+				const float gap = dOwn - d;
+				hit = edge * saturate((gap - 0.002) / 0.004) * saturate((0.12 - gap) / 0.04);
+				[branch] if (hit > 0 && own >= 0)
+				{
+					const float3 Q = ReconstructWorldPos(q, dn);
+					const float4 prm = cbPerObjectShadows.Params[own];
+					float4 pq = mul(cbPerObjectShadows.TexGen[own], float4(Q, 1));
+					pq.xy /= pq.w;
+					pq.z = pq.z * prm.x - prm.y;
+					// lit 1: nothing in the own map up to 1.5 cm behind Q - Q is face skin (pushed 4 cm) or outside the map
+					const float faceLit = Fwd_PerObjShadows.SampleCmpLevelZero(ssFwdComparison, float3(pq.xy, own), pq.z + 0.015 * prm.x);
+					rejected = max(rejected, hit * faceLit);
+					hit *= 1 - faceLit;
+				}
+			}
+			occ += hit;
+			rayMax = max(rayMax, hit);
+		}
+		occMax += rayMax;
+	}
+	// x: toon - any step of a ray covered (the band's edge is the occluder's contour moved by the full reach: no step
+	// quantization), averaged over the three parallel rays; y: natural - the covered fraction of all steps (falls off along the band)
+	return float3(occMax / 3.0, saturate(occ / 12.0), rejected);
+}
+
+int MmdHairRoute()
+{
+	return (int)(cbMmdToonLight.Info.y + 0.5);
+}
+
+// eyes: the Eye Shade amount (cvar mmd_EyeShade through cbMmdToonLight.Ext.w when 0 or more, else the material)
+float MmdEyeShadeAmount()
+{
+	return saturate(cbMmdToonLight.Ext.w >= 0 ? cbMmdToonLight.Ext.w : EyeShade);
+}
+
+// half widths of the eye's lit / shade transitions (in the light value, and in the shadow visibility): wide, so an eye fades
+// between lit and shade over a few frames as the head turns or hair sways across it instead of flicking
+
+pixout MmdShadePS(MmdShadeV2F IN2)
+{
+	pixout OUT = (pixout)0;
+	vert2FragGeneral IN = IN2.g;
+
+	const half4 texel = GetDiffuseTex(diffuseTex, IN.baseTC.xy);   // linear (sRGB lookup)
+	float alpha = texel.a * MatDifColor.w;
+
+#if %_RT_ALPHATEST
+	clip(texel.a - Get_MaterialAlphaTest());
+#endif
+
+	const float3 worldPos = IN.vView.xyz + GetWorldViewPos();
+
+	// Global overrides (renderer cvars, 0 = this material's value)
+	const float4 over = cbPerObjectShadows.Info;
+	const float  modeCode = floor(over.w / 4.0 + 0.01);
+	const float  selfCode = over.w - 4.0 * modeCode;
+	const float  K = over.y > 0.5 ? over.y - 1.0 : ShadeStrength;
+	const bool   toonOn = (over.z > 0.5 ? over.z - 1.0 : ToonShade) > 0.5;
+	const int    selfMode = (int)((selfCode > 0.5 ? selfCode - 1.0 : SelfShadow) + 0.5);
+	int          mode = (int)((modeCode > 0.5 ? modeCode - 1.0 : ShadeMode) + 0.5);
+	const float4 mo = cbPerObjectShadows.Mmd;
+	const float3 stat = float3(MmdOver(mo.x, StatDepth), MmdOver(mo.y, StatSaturation), MmdOver(mo.z, StatHue));
+	const float  faceShape = saturate(MmdOver(mo.w, FaceShape));
+
+	// Shading normal (as Illum: tangent x bitangent), turned toward the viewer for two-sided sheets seen from behind
+	float3 N = normalize(cross(IN.vTangent.xyz, IN.vBinormal.xyz) * IN.vTangent.w);
+	const bool backFace = dot(N, IN.vView.xyz) > 0;
+	if (backFace)
+		N = -N;
+
+	// eye part (converter data, decoded in the vertex shader): one point and normal per eye
+	// eyeW: how far the pixel takes the eye's value (1 on eye parts)
+	float eyeW = saturate(IN2.EyeP.w);
+	const bool   eye = eyeW > 0.001;
+
+	// Face data (converter, white = none)
+	const float4 vc = IN2.Color;
+	const float  faceW = 1 - vc.a;
+	const float  chin = 1 - vc.b;
+	// proxy normal of the converter (RG; white = no data, then the mesh normal); faceW = how far the normal moves toward it.
+	// Where the proxy exists but the weight is low (nose, rim) the pixel may darken toward the proxy, never lighten.
+	const bool   hasProxy = !(vc.r > 0.99 && vc.g > 0.99) && !backFace;
+	float3 Np = N;
+	[branch] if (hasProxy)
+	{
+		const float2 xy = vc.rg * 2 - 1;
+		const float  z = sqrt(saturate(1 - dot(xy, xy)));
+		Np = normalize(xy.x * normalize(IN.vTangent.xyz) + xy.y * normalize(IN.vBinormal.xyz) + z * N);
+	}
+	// on eye parts the face path takes the eye's normal as its proxy (the face ellipsoid's normal at the eye); its result is
+	// replaced by the eye's value below (eyeW)
+	[branch] if (IN2.EyeP.w > 0.001)
+		Np = normalize(IN2.EyeN.xyz);
+	const float3 Ns = normalize(lerp(N, Np, saturate(faceW * faceShape)));
+
+	// Light for N.L: the sun or the camera key light; on the face, its vertical component (character up) flattened
+	const float3 keyL = MmdKeyLightDir(LightFollowCamera > 0.5);
+	float3 L = keyL;
+	[branch] if (faceW > 0.002 && FaceLightFlatten > 0)
+	{
+		const float3 up = normalize(float3(CD_WorldMatrix[0].z, CD_WorldMatrix[1].z, CD_WorldMatrix[2].z));
+		const float3 Lh = L - FaceLightFlatten * faceW * dot(L, up) * up;
+		const float  len = length(Lh);
+		L = len > 1e-3 ? Lh / len : L;
+	}
+	float NdotL = dot(Ns, L);
+	if (hasProxy && faceShape > 0)
+		NdotL = min(NdotL, lerp(NdotL, dot(Np, L), faceShape));
+	NdotL -= chin * FaceChinBias;
+
+	// Sun visibility: cascades (everything but characters with their own map) and the other characters' per-object maps;
+	// the own map separately (wide kernel, receiver normal offset)
+	float othersVis = 1, selfVis = 1;
+	float3 band = 0;          // debug values
+	float  rawTap = 1, texelMm = 0;
+#if !%_RT_SECONDARY_VIEW
+	const uint ownId = asuint(CD_CustomData2.z);
+	othersVis = min(1 - Fwd_SampleSunShadowMaps(worldPos), Fwd_SamplePerObjectShadows(worldPos, ownId));
+	const int own = MmdOwnMapIndex(ownId);
+	const MmdOwnMapSample ownSample = MmdOwnMapProj(max(own, 0), worldPos + N * SelfShadowOffset);
+	const int   hairRoute = MmdHairRoute();
+	const float selfRadius = cbMmdToonLight.Tune.w >= 0 ? cbMmdToonLight.Tune.w : SelfShadowSmooth;
+	const float faceBandW = hairRoute == 2 ? (hasProxy ? 1 : saturate(faceW * 4)) : 0;
+	[branch] if (selfMode > 0 && own >= 0)
+	{
+		[branch] if (hairRoute == 0)
+			selfVis = MmdOwnMapLit(own, ownSample, selfRadius, MmdFaceSelfGap() * saturate(faceW * 4));
+		else
+		{
+			// route 1 (default) the smooth field everywhere; route 2 (experimental) the screen-space band toward the key on
+			// every pixel, on face skin instead of the field, elsewhere the darkest of both
+			[branch] if (faceBandW < 1)
+				selfVis = MmdOwnMapField(own, ownSample, selfRadius);
+			[branch] if (hairRoute >= 2)
+			{
+				band = MmdHairBand(worldPos, normalize(IN.vView.xyz), IN.WPos.w, MmdKeyLightDir(LightFollowCamera > 0.5), cbMmdToonLight.Info.z, own);
+				const float bandVis = 1 - (mode == 1 ? band.y : band.x);
+				selfVis = min(lerp(selfVis, 1, faceBandW), bandVis);
+			}
+		}
+		[branch] if (cbMmdToonLight.Info.w > 0.5)
+		{
+			rawTap = Fwd_PerObjShadows.SampleCmpLevelZero(ssFwdComparison, float3(ownSample.p.xy, own), ownSample.p.z);
+			float mapW, mapH, mapN;
+			Fwd_PerObjShadows.GetDimensions(mapW, mapH, mapN);
+			texelMm = 1000.0 / max(ownSample.p.w * mapW, 1e-3);
+		}
+	}
+#endif
+
+	// toon light modifiers (0 when there are none); z = soften factor of the transition width (1 = none)
+	float3 toonMod = float3(0, 0, 1);
+	[branch] if (cbMmdToonLight.Info.x > 0.5)
+		toonMod = MmdToonModifiers(worldPos, Ns);
+	const bool anyMod = toonMod.x > 0 || toonMod.y > 0;
+	const float soften = toonMod.z;
+
+	// eyes: the light value of the whole eye from its fixed point (the eye's front centre): N.L with the eye's normal (the face
+	// ellipsoid's there; Face Light Flatten as on the face), sun / other characters' shadows and the own map (a 1 cm disc, zSlope 0)
+	// at the point moved out 5 mm (the eye parts and the face skin are out of the own map, so nothing of the eye shadows it; a 2 cm
+	// offset lifted it out of the hair shadows over the eye); the modifiers at the point. Every pixel of one eye gets the same value, so
+	// nothing draws an edge inside the eye; the wide transitions fade a whole eye in and out of shade.
+	float tEye = 0, eyeSelf = 1, eyeOthers = 1;
+	[branch] if (eye)
+	{
+		const float3 Pe = IN2.EyeP.xyz / max(IN2.EyeP.w, 1e-4) + GetWorldViewPos();
+		const float3 Ne = normalize(IN2.EyeN.xyz);
+		float3 Le = keyL;
+		[branch] if (FaceLightFlatten > 0)
+		{
+			const float3 up = normalize(float3(CD_WorldMatrix[0].z, CD_WorldMatrix[1].z, CD_WorldMatrix[2].z));
+			const float3 Lh = Le - FaceLightFlatten * dot(Le, up) * up;
+			Le = length(Lh) > 1e-3 ? normalize(Lh) : Le;
+		}
+		const float nlE = dot(Ne, Le);
+		const float3 Ps = Pe + Ne * MMD_EYE_LOOKUP_OFFSET;
+#if !%_RT_SECONDARY_VIEW
+		eyeOthers = min(1 - Fwd_SampleSunShadowMaps(Ps), Fwd_SamplePerObjectShadows(Ps, ownId));
+		[branch] if (selfMode > 0 && own >= 0)
+			eyeSelf = MmdOwnMapLit(own, MmdOwnMapProjAt(own, Ps, ownSample.p.w), MMD_EYE_SELF_RADIUS, 0);
+#endif
+		float3 modE = float3(0, 0, 1);
+		[branch] if (cbMmdToonLight.Info.x > 0.5)
+			modE = MmdToonModifiers(Pe, Ne);
+		const bool  anyModE = modE.x > 0 || modE.y > 0;
+		const float sE = modE.z;
+		// the eye's own-map visibility to the self-shadow term: only a clear cover (hair over the eye) shades it; the eye point sees
+		// some partial cover from the lid / fringe region in most light directions (0.6-0.8 on a measured face under a plain sun),
+		// which must not shade a whole eye
+		const float selfE = smoothstep(0.425 - MMD_EYE_SELF_EDGE * sE, 0.425 + MMD_EYE_SELF_EDGE * sE, eyeSelf);
+		if (mode == 1)
+		{
+			const float wrapNL = toonOn ? saturate((nlE + NaturalWrap) / (1 + NaturalWrap)) : 1;
+			float v = wrapNL * lerp(1, eyeOthers * selfE, ShadowStrength);
+			if (anyModE)
+				v = MmdToonApply(v, modE.xy);
+			const float nh = 0.5 * NaturalSoftness;
+			tEye = 1 - smoothstep(nh - nh * sE, nh + nh * sE, v);
+		}
+		else
+		{
+			const float vSelf = selfMode == 1 ? lerp(1, selfE, ShadowStrength) : 1;
+			float v = (toonOn ? 0.5 + 0.5 * (nlE - ToonThreshold) : 1) * vSelf;
+			if (anyModE)
+				v = MmdToonApply(v, modE.xy);
+			const float w = MMD_EYE_EDGE * sE;
+			tEye = (toonOn || selfMode == 1 || anyModE) ? 1 - smoothstep(0.5 - w, 0.5 + w, v) : 0;
+			float sv = selfMode == 2 ? min(eyeOthers, eyeSelf) : eyeOthers;
+			if (anyModE)
+				sv = sv + modE.x * (1 - sv);
+			const float wc = MMD_EYE_CAST_EDGE * sE;
+			tEye = max(tEye, (1 - smoothstep(0.5 - wc, 0.5 + wc, sv)) * ShadowStrength);
+		}
+		tEye *= MmdEyeShadeAmount();
+	}
+
+	float t = 0;
+	float3 debugColor = 0;
+	if (mode == 1)
+	{
+		// Natural: wrapped N.L x soft visibility, one continuous ramp position
+		const float wrapNL = toonOn ? saturate((NdotL + NaturalWrap) / (1 + NaturalWrap)) : 1;
+		// the own map remapped as in toon mode (thin strands drop out): its soft field alone draws dirty patches on faces
+		const float vis = lerp(1, othersVis * MmdSelfRemapSoft(selfVis, soften), ShadowStrength);
+		float v = wrapNL * vis;
+		if (anyMod)
+			v = MmdToonApply(v, toonMod.xy);
+		// Soften widens the gradient about its middle (soften 1: smoothstep(0, NaturalSoftness, v) as before)
+		const float nh = 0.5 * NaturalSoftness;
+		t = 1 - smoothstep(nh - nh * soften, nh + nh * soften, v);
+		t += CastShadowDepth * (1 - vis);
+	}
+	else
+	{
+		// Toon. Self Shadow 1: own-map visibility multiplied into the light term before the one threshold (no seam)
+		// the smoothed own-map field is remapped first: partial cover by thin strands does not reach the threshold, only dense
+		// hair does (0.1..0.5 chosen by pictures)
+		const float selfRemap = MmdSelfRemapSoft(selfVis, soften);
+		const float vSelf = selfMode == 1 ? lerp(1, selfRemap, ShadowStrength) : 1;
+		float v = (toonOn ? 0.5 + 0.5 * (NdotL - ToonThreshold) : 1) * vSelf;
+		// the modifiers move the light value before the threshold (fill also opens the cast shadows below)
+		if (anyMod)
+			v = MmdToonApply(v, toonMod.xy);
+		// Soften: the transition width times the soften factor, about the same threshold (the terminator stays)
+		const float edgeW = max(0.5 * ToonSoftness * soften, fwidth(v));
+		float tToon = (toonOn || selfMode == 1 || anyMod) ? 1 - smoothstep(0.5 - edgeW, 0.5 + edgeW, v) : 0;
+		// cast shadows of others (and the own map in Self Shadow 2): thresholded, darkest wins
+		float sv = selfMode == 2 ? min(othersVis, selfVis) : othersVis;
+		if (anyMod)
+			sv = sv + toonMod.x * (1 - sv);
+		const float visSharp = saturate((sv - 0.5) / (max(fwidth(sv), 0.02) * soften) + 0.5);
+		const float vis = lerp(sv, visSharp, ShadowSharpness);
+		const float tCast = (1 - vis) * ShadowStrength * (1 + CastShadowDepth);
+		t = max(tToon, tCast);
+	}
+	if (eye)
+		t = lerp(t, tEye, eyeW);
+	[branch] if (cbMmdToonLight.Info.w > 0.5)
+	{
+		// debug (mmd_HairShadowDebug): 1 = own map: R texel size (mm / 4), G one raw tap, B the visibility used;
+		// 2 = face band: R covered fraction, G face weight, B occluders rejected as face skin
+		debugColor = cbMmdToonLight.Info.w < 1.5 ? float3(texelMm / 4, rawTap, selfVis) : float3(band.x, faceW, band.z);
+		mode = 4;
+	}
+	if (mode == 2)
+	{
+		// debug (mmd_ShadeMode 2): R = face weight, G = own-map visibility (smoothed), B = visibility from other objects
+		debugColor = float3(faceW, selfVis, othersVis);
+		// eye parts R 0.5, G the eye's own-map visibility, B its visibility from other objects (one value per eye)
+		if (eye)
+			debugColor = lerp(debugColor, float3(IN2.EyeN.w > 0.5 ? 0.5 : 0.25, eyeSelf, eyeOthers), eyeW);
+	}
+	[branch] if (mode == 3)
+	{
+		// debug (mmd_ShadeMode 3, depth check): scene linear depth around the pixel. G: the depth buffer holds this pixel's
+		// own surface (the character is in the Z pre-pass, ForceZpass). R: rim - a surface more than 10 cm farther a few pixels
+		// toward the light in screen space (the light's direction projected onto the screen; from behind = toward the
+		// silhouette side facing it)
+		const int2  px = int2(IN.WPos.xy);
+		const float far = CV_NearFarClipDist.y;
+		const float dOwn = IN.WPos.w;
+		const float dBuf = linearDepthTex.Load(int3(px, 0)).x * far;
+		const float3 Lv = mul((float3x3)CV_ViewMatr, L);
+		float2 dir = float2(Lv.x, -Lv.y);
+		dir = dot(dir, dir) > 1e-6 ? normalize(dir) : float2(1, 0);
+		const float stepPx = clamp(6.0 * CV_ScreenSize.y / 1080.0 * 4.0 / max(dOwn, 0.5), 1.0, 24.0);
+		float rim = 0;
+		[unroll] for (int k = 1; k <= 4; ++k)
+		{
+			const int2  q = clamp(px + int2(dir * stepPx * k / 4.0), int2(0, 0), int2(CV_ScreenSize.xy) - 1);
+			const float dq = linearDepthTex.Load(int3(q, 0)).x * far;
+			rim = max(rim, saturate((dq - dOwn - 0.1) / 0.2));
+		}
+		debugColor = float3(rim, abs(dBuf - dOwn) < 0.02 ? 1 : 0, 0);
+	}
+
+	const float3 albedo = texel.rgb * MatDifColor.rgb;
+	const float3 baseLab = MmdLinToOklab(albedo);
+	float3 lab = baseLab;
+	[branch] if (t > 1e-3)
+	{
+		MmdShadeParams sp;
+		const float darkKeep = lerp(1.0, smoothstep(0.25, 0.55, baseLab.x), DarkFade);
+		sp.K = lerp(K, min(K, MMD_EYE_SHADE_K), eyeW) * darkKeep;
+		sp.chromaK = darkKeep;
+		sp.depth = ShadeDepth;
+		sp.stat = stat;
+		float3 shadeLab = MmdShadeRule(baseLab, sp);
+		if (ShadeTintAmount > 0)
+			shadeLab = lerp(shadeLab, MmdLinToOklab(albedo * ShadeTint.rgb), ShadeTintAmount);
+		if (t <= 1)
+			lab = lerp(baseLab, shadeLab, t);
+		else
+			lab = lerp(shadeLab, MmdShadeRule(shadeLab, sp), saturate(t - 1));
+	}
+
+	float3 target = t > 1e-3 ? MmdOklabToLin(lab) : albedo;
+
+	// back light (rim): on top of the lit / shade decision, not blocked by shadows; only where the depth pre-pass holds the
+	// pixel. Bloom: the rim pixels' scene value is raised above display white so the post bloom picks them up.
+	float bloomBoost = 0;
+#if !%_RT_SECONDARY_VIEW
+	[branch] if (cbMmdToonLight.Ext.x > 0.5)
+	{
+		const int nBack = (int)(cbMmdToonLight.Ext.x + 0.5);
+		[loop] for (int bi = 0; bi < nBack; ++bi)
+		{
+			const float3 Lb = MmdBackLightDir(bi, keyL);
+			const float3 rim = MmdRim(bi, IN.WPos.xy, IN.WPos.w, N, Lb, faceW * (1 - eyeW));   // eyes as before (no face reduce)
+			[branch] if (rim.x > 1e-3)
+			{
+				target = lerp(target, MmdRimColour(bi, target), rim.x);
+				if (((int)(cbMmdToonLight.BackParams[bi].w + 0.5)) & 2)
+					bloomBoost = max(bloomBoost, rim.x);
+			}
+			[branch] if (cbMmdToonLight.Ext.z > 0.5 && bi == 0)
+			{
+				debugColor = rim;
+				mode = 4;
+			}
+		}
+	}
+#endif
+	if (mode >= 2)
+		target = debugColor;
+
+	const MmdToneMap toneMap = MmdGetToneMap();
+
+	// Edge line (Inside mode), as MmdFlat
+	float outline = 0;
+	[branch] if (OutlineEdge > 0.5 && MmdOutlineEntityOn())
+		outline = MmdOutlineStrength(int2(IN.WPos.xy)) * OutlineOpacity;
+	if (outline > 0)
+		target = lerp(target, OutlineColor.rgb, outline);
+
+	float3 cScene = MmdDisplayToScene(target, toneMap);
+	if (bloomBoost > 0)
+		cScene *= 1 + 3 * bloomBoost;
+	Fwd_ApplyFog(worldPos, IN.vView.xyz, IN.WPos, cScene);
+
+	OUT.Color.rgb = cScene;
+	OUT.Color.a = 1;
+#if %_RT_ALPHABLEND
+	OUT.Color.a = alpha;
+#endif
+
+	return OUT;
+}
+
+//////////////////////////////// technique ////////////////
+
+technique General
+<
+	string Script =
+		"TechniqueZ=ZPass;"
+		"TechniqueMotionBlur=MotionBlurPass;"
+		"TechniqueCustomRender=CustomRenderPass;"
+		"TechniqueShadowGen=ShadowGen;"
+		"TechniqueDebug=DebugPass;"
+>
+{
+	pass p0
+	{
+		VertexShader = MmdShadeVS() GeneralVS;
+		PixelShader = MmdShadePS() GeneralPS;
+
+		ZEnable = true;
+		ZWriteEnable = false;
+		ZFunc = LEqual;
+		CullMode = Back;
+	}
+}
+
+//////////////////////////////// Common techniques ////////////////
+
+#include "CommonZPass.cfi"
+#include "CommonMotionBlurPass.cfi"
+#define MMD_FACE_CASTER_PUSH 0.04
+#include "MmdShadowGenPass.cfi"
+#include "CommonDebugPass.cfi"

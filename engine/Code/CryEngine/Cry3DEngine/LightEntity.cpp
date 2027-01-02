@@ -2380,8 +2380,8 @@ void CLightEntity::InitShadowFrustum_OBJECT(ShadowMapFrustum* pFr, struct SPerOb
 	pFr->RequestUpdates(1);
 	pFr->m_eFrustumType = ShadowMapFrustum::e_PerObject;
 
-	// mark the object to be rendered into shadow map
-	COctreeNode::SetTraversalFrameId((IRenderNode*)pPerObjectShadow->pCaster, passInfo.GetMainFrameID(), ~0);
+	// mark the object to be rendered into shadow map (its own bit; stock passed ~0 = BIT(-1), which the frustum never tested)
+	COctreeNode::SetTraversalFrameId((IRenderNode*)pPerObjectShadow->pCaster, passInfo.GetMainFrameID(), COctreeNode::kPerObjectTraversalLod);
 
 	// get caster's bounding box and scale
 	const AABB objectBBox = pPerObjectShadow->pCaster->GetBBox();
@@ -2399,11 +2399,21 @@ void CLightEntity::InitShadowFrustum_OBJECT(ShadowMapFrustum* pFr, struct SPerOb
 
 	// now update frustum params based on object box
 	AABB objectsBox = pFr->aabbCasters;
-	const Vec3 lightPos = light.m_Origin - passInfo.GetCamera().GetPosition() + objectsBox.GetCenter();
+
+	// The eye looks at the box from the sun direction, from 10 km instead of the sun's real position (stock:
+	// light.m_Origin - camera, ~1e6 m). At 1e6 m the near plane is ~1e6 m for a depth range of ~20 m: the shadow-gen
+	// vertex transform carries ~1e6 m translations in float32 (cm-sized jitter) and the mask's volume inverse is badly
+	// conditioned. The eye must stay FAR though: shadow gen writes z/w of this perspective projection
+	// while the mask compares clip z / fFarDist (ShadowMaskGen.cfx CalcShadowSpace), which agree only while z ~ far for
+	// every receiver - the error is depth x (far - z) / far, here at most ~1 cm; at 50 m receivers read up to 30 % too near (no shadow).
+	const Vec3 sunDir = (light.m_Origin - passInfo.GetCamera().GetPosition()).GetNormalizedSafe(Vec3(0, 0, 1));
+	const float eyeDistance = objectsBox.GetRadius() + 10000.0f;
+
+	const Vec3 lightPos = objectsBox.GetCenter() + sunDir * eyeDistance;
 	const Vec3 lookAt = objectsBox.GetCenter();
 
 	pFr->vProjTranslation = objectsBox.GetCenter();
-	pFr->vLightSrcRelPos = light.m_Origin - passInfo.GetCamera().GetPosition();
+	pFr->vLightSrcRelPos = sunDir * eyeDistance;
 	pFr->fFOV = (float)RAD2DEG(atan_tpl(objectsBox.GetRadius() / (lookAt - lightPos).GetLength())) * 2.0f;
 	pFr->fProjRatio = 1.0f;
 	pFr->fNearDist = pFr->vLightSrcRelPos.GetLength() - objectsBox.GetRadius();

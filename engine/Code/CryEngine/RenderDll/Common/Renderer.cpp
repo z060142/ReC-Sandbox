@@ -4947,6 +4947,15 @@ void CRenderer::FlushPendingUploads()
 #endif
 }
 
+// CryMMD: the toon lights of this frame reach the render thread in command order (the frame they were set for).
+void CRenderer::SetMmdToonLights(const SMmdToonLights& lights)
+{
+	if (m_pRT)
+		ExecuteRenderThreadCommand([this, lights] { m_mmdToonLightsRT = lights; }, ERenderCommandFlags::None);
+	else
+		m_mmdToonLightsRT = lights;
+}
+
 void CRenderer::SetCloakParams(const SRendererCloakParams& cloakParams)
 {
 	CV_r_cloakLightScale                = cloakParams.fCloakLightScale;

@@ -1,0 +1,300 @@
+// MmdOutline.cfi - edge lines of the MmdFlat shader (CryMMD): the parameters both outline modes share, and the
+// "Inside" mode: screen-space lines in the MmdFlat forward colour pass. The "Outside" mode (
+// MMD-style inverted hull) is the %MMD_HULL variant of MmdFlat.cfx, drawn as a second draw of the skin (IAttachment
+// overlay material, set by the MMD Model component).
+//
+// Origin: the edge detection is the one of OutlineLens.cfx by Sherefox (a transparent lens plane that outlines
+// whatever is behind it, 2026): linear-depth second difference divided by the centre depth, plus a crease term,
+// thresholds, width in pixels, opacity and colour with the same meanings and defaults. Here the character outlines
+// itself: its own G-buffer pass (MmdFlat is ForceZpass) has already put its depth into the scene linear depth (t32),
+// which every forward pass has bound, so the colour pass can look at its neighbours. No lens plane, no material
+// texture (a crash came from binding an engine target through a material slot).
+//
+// Differences from the lens, and why:
+// - Crease term: the lens compares G-buffer normals, but no forward pass in 5.7.1 can read the G-buffer normals
+//   (SceneForward.cpp binds none; SCENE_NORMALS_MAP is never filled). The same quantity, 1 - cos(angle between the
+//   surfaces), is taken from the depth taps themselves: the bend between the left and right half (and up / down) of
+//   the cross, from camera-relative positions. Same threshold scale as the lens normal threshold.
+// - Only pixels of the character itself can be drawn: the line lies inside the silhouette.
+// - Switches: per material OutlineEdge (the PMX draw-edge flag), per entity the MMD Model component
+//   Rendering: Outline, which reaches the shader through the render node HUD-silhouette value (CD_CustomData1,
+//   the only per-entity value the per-draw constants carry; CryMMD writes the code 'M', 'M', kind, width there - see
+//   MmdOutlineEntityOn).
+
+SCENE_DEPTH_MAP
+
+float4 OutlineColor
+<
+	register = REG_PM_PARAM_INCL_3;
+	string UIName = "Outline Color";
+	string UIHelp = "Line colour as it shows on screen (the PMX edge colour)";
+	string UIWidget = "color";
+> = {0.0, 0.0, 0.0, 1.0};
+
+float OutlineEdge
+<
+	register = REG_PM_PARAM_6.w;
+	string UIName = "Outline Edge";
+	string UIHelp = "1 = this material draws edge lines when the MMD Model Rendering: Outline is on (the PMX edge flag); 0 = never (eyes, mouth, face overlays)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 1.0;
+> = 1.0;
+
+float OutlineWidth
+<
+	register = REG_PM_PARAM_7.x;
+	string UIName = "Outline Width";
+	string UIHelp = "Line width: 3 x the PMX edge size (1.5 for edge 1/2). Pixels at 1080 lines, scaled with the resolution and thinner with distance (see MMD_OUTLINE_* in MmdOutline.cfi)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 8.0; float UIStep = 0.1;
+> = 1.5;
+
+float DepthThreshold
+<
+	register = REG_PM_PARAM_7.y;
+	string UIName = "Outline Depth Threshold";
+	string UIHelp = "Sensitivity to depth breaks - silhouette and overlaps. Lower = more lines";
+	string UIWidget = "slider";
+	float UIMin = 0.0001; float UIMax = 0.05; float UIStep = 0.0001;
+> = 0.004;
+
+float NormalThreshold
+<
+	register = REG_PM_PARAM_7.z;
+	string UIName = "Outline Crease Threshold";
+	string UIHelp = "Inside mode: sensitivity to creases (1 - cos of the bend between surfaces), drawn at half strength. Lower = more lines; 2 = off";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 2.0; float UIStep = 0.01;
+> = 0.6;
+
+float OutlineOpacity
+<
+	register = REG_PM_PARAM_7.w;
+	string UIName = "Outline Opacity";
+	string UIHelp = "Line opacity (the PMX edge colour alpha)";
+	string UIWidget = "slider";
+	float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01;
+> = 1.0;
+
+// The MMD Model component per-entity code (IRenderNode::m_nHUDSilhouettesParam): 'M', 'M', kind, width. Kind 'D' = Inside
+// (this colour pass draws the line), 'O' = Outside (only the hull reads it); width = the component's Outline Width x 32.
+// Inside on?
+bool MmdOutlineEntityOn()
+{
+#if %_RT_ENVIRONMENT_CUBEMAP || %_RT_SECONDARY_VIEW
+	return false;   // instanced constants have no CD_CustomData1; recursive views see the depth of the main view
+#else
+	const float4 code = CD_CustomData1 * 255.0;
+	return all(abs(code.xyz - float3(77.0, 77.0, 68.0)) < 0.5) && code.w > 0.5;
+#endif
+}
+
+// The component's Outline Width (scale), 1 without a code.
+float MmdOutlineEntityScale()
+{
+#if %_RT_ENVIRONMENT_CUBEMAP || %_RT_SECONDARY_VIEW
+	return 1.0;
+#else
+	const float4 code = CD_CustomData1 * 255.0;
+	const bool ours = all(abs(code.xy - 77.0) < 0.5) && (abs(code.z - 68.0) < 0.5 || abs(code.z - 79.0) < 0.5) && code.w > 0.5;
+	return ours ? floor(code.w + 0.5) / 32.0 : 1.0;
+#endif
+}
+
+// Width rules shared by both modes. A material's Outline Width w (3 x PMX edge size, 1.5 for the common edge 1/2):
+// - on screen: w x MMD_OUTLINE_PX pixels at 1080 lines (0.8, 1.2 px for w 1.5; was 1.25), scaled with the render height (same look at any resolution);
+// - at most w x MMD_OUTLINE_MAX_WORLD metres wide: beyond the distance where the screen width would need more, the line
+//   keeps its size in the world and thins on screen (a far character is not a black blob). MMD itself scales its edge
+//   with the camera distance (constant screen width); the clamp is ours.
+#define MMD_OUTLINE_PX         0.8
+#define MMD_OUTLINE_MAX_WORLD  0.003
+
+// Metres covered by one pixel at view depth z (metres).
+float MmdPixelWorldSize(float z)
+{
+	return 2.0 * z / (CV_ProjMatr[1][1] * CV_ScreenSize.y);
+}
+
+// Line width in pixels at view depth z (metres) for the material's Outline Width and the entity's scale.
+float MmdOutlinePixels(float z)
+{
+	const float w = OutlineWidth * MmdOutlineEntityScale();
+	const float px = w * MMD_OUTLINE_PX * CV_ScreenSize.y / 1080.0;
+	return min(px, w * MMD_OUTLINE_MAX_WORLD / max(MmdPixelWorldSize(z), 1e-6));
+}
+
+// Load clamped to the screen, so a wide radius cannot fake an edge along the border (as the lens).
+int2 MmdOutlineClamp(int2 px)
+{
+	return clamp(px, int2(0, 0), int2(CV_ScreenSize.xy) - 1);
+}
+
+float MmdOutlineDepth(int2 px)
+{
+	return linearDepthTex.Load(int3(MmdOutlineClamp(px), 0)).x;
+}
+
+// 1 - cos of the bend between the segments a -> c and c -> b (0 on a plane or a straight line).
+float MmdOutlineBend(float3 pA, float3 pC, float3 pB)
+{
+	const float3 u = pC - pA;
+	const float3 v = pB - pC;
+	const float  uu = dot(u, u), vv = dot(v, v);
+	if (uu < 1e-12 || vv < 1e-12)
+		return 0;   // tap clamped at the screen border
+	return 1.0 - dot(u, v) * rsqrt(uu * vv);
+}
+
+// the line no longer switches on a 2-tap thin test (that flipped pixel by pixel along hair strands 2-3 line widths
+// wide at ~4 m and broke the line into dots). Smooth, per-pixel-exact measures scale it instead, taken by stepping 1 pixel
+// at a time through the depth buffer (depth is point-sampled per pixel: a step between two parts is a jump between
+// neighbouring pixels) - the usual "minimum feature size" / "isolated hit" suppression of screen-space line detectors:
+// - Part width along the axis (between the step on the line side and the next step on the other side): ramps from 0 at
+//   MMD_OUTLINE_THIN_LO x r to full MMD_OUTLINE_THIN_SPAN + r pixels wider. A strand 2 px wide gets no line instead of dots.
+// - Hole width: the far side behind the step, until a nearer surface comes back. A pinhole between overlapping face parts
+//   (e.g. a grey 2x3 px square on a cheek / nose at 4 m) or a slit between strands draws no rim.
+// - Both take the smallest value of the pixel and its two neighbours along the line (same surface), so one pixel judged
+//   differently from its neighbours along a strand cannot stay as a lone dot.
+// - Only steps at least MMD_OUTLINE_PEER x the line's own step count as boundaries: the next strand 1 cm behind ends a strand
+//   seen over the face, but the hair mass seen against the background keeps its silhouette line.
+// - Visible run length along the line: if a nearer part covers the line on both sides within a few pixels (a back strand
+//   between front strands, the face contour seen through a gap in the hair), it fades out below
+//   MMD_OUTLINE_RUN_LO x r + 1 .. + RUN_SPAN + r pixels. A run that ends because the line itself ends does not count.
+// (no comments on #define lines: the FX parser of 5.7.1 crashes on them)
+// MARCH: pixels stepped at most per direction; OPEN: "no step found"; THIN_LO x r: part width (px) where the line starts,
+// + THIN_SPAN + r px to full strength; RUN_LO x r + 1: visible run (px) under which nothing is drawn, + RUN_SPAN + r px to full;
+// a hole of r + 1 px or less draws no rim, full strength HOLE_SPAN px wider
+#define MMD_OUTLINE_MARCH      10
+#define MMD_OUTLINE_OPEN       100.0
+#define MMD_OUTLINE_THIN_LO    2.0
+#define MMD_OUTLINE_THIN_SPAN  3.0
+#define MMD_OUTLINE_RUN_LO     1.0
+#define MMD_OUTLINE_RUN_SPAN   3.0
+#define MMD_OUTLINE_HOLE_SPAN  3.0
+#define MMD_OUTLINE_PEER       0.5
+
+// Pixels of the part from px (exclusive) along dir before a step: farther step -> its count; a nearer step -> OPEN if
+// nearerEnds is false, else its count; no step within MARCH -> OPEN. A step is deeper than rel x depth and than minStep.
+float MmdOutlineMarch(int2 px, int2 dir, float dC, float rel, float minStep, bool nearerEnds)
+{
+	float prev = dC;
+	[loop] for (int i = 1; i <= MMD_OUTLINE_MARCH; ++i)
+	{
+		const float d = MmdOutlineDepth(px + dir * i);
+		const float t = max(rel * prev, minStep);
+		if (d - prev > t)
+			return nearerEnds ? MMD_OUTLINE_OPEN : float(i - 1);
+		if (prev - d > t)
+			return nearerEnds ? float(i - 1) : MMD_OUTLINE_OPEN;
+		prev = d;
+	}
+	return MMD_OUTLINE_OPEN;
+}
+
+// Part width (x) and hole width (y) in pixels at pixel q of depth dQ, the step lying toward toStep:
+// - width: pixels of the part from the step on that side to the next step on the other side (MmdOutlineMarch);
+// - hole: the far side behind the step, from the jump to where a nearer surface comes back (as deep as peer at least):
+//   the far side seen through a gap only a few pixels wide (a pinhole between overlapping face parts, a slit between
+//   strands) - its rim would be a speck. OPEN when not found within MARCH.
+float2 MmdOutlineFeature(int2 q, float dQ, int2 toStep, float rel, float peer, int r)
+{
+	const float w = MmdOutlineMarch(q, toStep, dQ, rel, peer, false) + 1.0 + MmdOutlineMarch(q, -toStep, dQ, rel, peer, false);
+	float prev = dQ, hole = MMD_OUTLINE_OPEN;
+	bool  behind = false;
+	int   start = 0;
+	[loop] for (int i = 1; i <= MMD_OUTLINE_MARCH + r; ++i)
+	{
+		const float d = MmdOutlineDepth(q + toStep * i);
+		const float th = rel * prev;
+		if (!behind)
+		{
+			if (d - prev > th) { behind = true; start = i; }
+			else if (i > r + 1) break;
+		}
+		else if (prev - d > max(th, peer)) { hole = float(i - start); break; }
+		prev = d;
+	}
+	return float2(w, hole);
+}
+
+// One axis e (unit step (1,0) or (0,1)) of the Inside line at pixel px of depth dC, taps a / b at -r / +r.
+// t = the depth step that counts as an edge here (Outline Depth Threshold x dC: relative, as in the lens).
+// - One-sided: the lens' |second difference| fires on both sides of a step (double width where parts overlap). Only the
+//   NEAR side draws here: dA + dB - 2 dC > 0 (C nearer than its neighbours' mean). So every line lies inside the
+//   silhouette of the part in front - the outer silhouette and the edge of an arm over the torso alike.
+// - Thin parts and gaps: see the note above.
+float MmdOutlineAxis(int2 px, int2 e, int r, float dC, float dA, float dB, float t)
+{
+	const float lap = (dA + dB - 2.0 * dC) / t;
+	float s = saturate((lap - 1.0) * 2.0);                       // starts at the threshold, full at 1.5x
+	[branch] if (s > 0)
+	{
+		const float rel = 0.5 * max(DepthThreshold, 1e-6);   // half: a step the lap test counts can split over both sides
+		const int2  toStep = dA > dB ? -e : e;                       // the side of the step (farther there)
+		const float rf = float(r);
+
+		// the step itself: the largest pixel-to-pixel jump toward the step side. Boundaries met by the measures below count
+		// only if they are at least half as deep (relative MMD_OUTLINE_PEER): the next hair strand 1 cm behind ends a strand
+		// seen over the face 1.5 cm behind, but not the hair mass seen against the sky
+		float jump = 0, prevJ = dC;
+		[loop] for (int i = 1; i <= r; ++i)
+		{
+			const float d = MmdOutlineDepth(px + toStep * i);
+			jump = max(jump, d - prevJ);
+			prevJ = d;
+		}
+		const float peer = MMD_OUTLINE_PEER * jump;
+
+		// 1. part width and 2. hole, each the smallest of this pixel and its two neighbours along the line (on the same
+		//    surface): one pixel judged differently from its neighbours along a strand cannot stay as a lone dot
+		const int2 p = int2(e.y, e.x);
+		float2 f = MmdOutlineFeature(px, dC, toStep, rel, peer, r);
+		[unroll] for (int k = -1; k <= 1; k += 2)
+		{
+			const int2  q = px + p * k;
+			const float dQ = MmdOutlineDepth(q);
+			if (abs(dQ - dC) < t)
+				f = min(f, MmdOutlineFeature(q, dQ, toStep, rel, peer, r));
+		}
+		s *= saturate((f.x - MMD_OUTLINE_THIN_LO * rf) / (MMD_OUTLINE_THIN_SPAN + rf));
+		s *= saturate((f.y - (rf + 1.0)) / MMD_OUTLINE_HOLE_SPAN);
+
+		// 3. visible run along the line (covered on both sides by a nearer part within a few pixels: a speck)
+		[branch] if (s > 0)
+		{
+			const float run = MmdOutlineMarch(px, p, dC, rel, 0, true) + 1.0 + MmdOutlineMarch(px, -p, dC, rel, 0, true);
+			s *= saturate((run - (MMD_OUTLINE_RUN_LO * rf + 1.0)) / (MMD_OUTLINE_RUN_SPAN + rf));
+		}
+	}
+	return s;
+}
+
+// Inside line strength 0..1 at pixel px (antialiasing left to SMAA / TAA as in the lens).
+float MmdOutlineStrength(int2 px)
+{
+	const float dC = linearDepthTex.Load(int3(px, 0)).x;
+	const float widthPx = MmdOutlinePixels(dC * CV_NearFarClipDist.y);
+	// the taps are whole pixels: one-sided, so the line is as wide as the tap radius - radius = width rounded, at least 1;
+	// a line under 1 pixel fades instead
+	const int   r = max(1, int(widthPx + 0.5));
+	const float fade = saturate(widthPx);
+
+	const float dL = MmdOutlineDepth(px - int2(r, 0)), dR = MmdOutlineDepth(px + int2(r, 0));
+	const float dU = MmdOutlineDepth(px - int2(0, r)), dD = MmdOutlineDepth(px + int2(0, r));
+
+	const float t = max(DepthThreshold, 1e-6) * max(dC, 1e-6);
+	const float depthLine = max(MmdOutlineAxis(px, int2(1, 0), r, dC, dL, dR, t), MmdOutlineAxis(px, int2(0, 1), r, dC, dU, dD, t));
+
+	// Crease term from the same taps (see the header): camera-relative positions, bend per axis. Half strength: creases
+	// are detail inside a part, the silhouette lines carry the drawing. Off when Outline Crease Threshold is 2.
+	float creaseLine = 0;
+	[branch] if (NormalThreshold < 1.99)
+	{
+		const float3 pC = ReconstructWorldPos(px, dC, true);
+		const float creaseX = MmdOutlineBend(ReconstructWorldPos(MmdOutlineClamp(px - int2(r, 0)), dL, true), pC, ReconstructWorldPos(MmdOutlineClamp(px + int2(r, 0)), dR, true));
+		const float creaseY = MmdOutlineBend(ReconstructWorldPos(MmdOutlineClamp(px - int2(0, r)), dU, true), pC, ReconstructWorldPos(MmdOutlineClamp(px + int2(0, r)), dD, true));
+		creaseLine = 0.5 * saturate((max(creaseX, creaseY) / max(NormalThreshold, 1e-6) - 1.0) * 2.0);
+	}
+
+	return max(depthLine, creaseLine) * fade;
+}

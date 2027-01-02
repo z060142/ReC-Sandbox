@@ -372,7 +372,15 @@ bool CD3D9Renderer::PrepareShadowGenForFrustum(CRenderView* pRenderView, CRender
 			{
 				if (pCurFrustum->m_eFrustumType == ShadowMapFrustum::e_PerObject)
 				{
-					AABB lsBounds = CShadowUtils::GetShadowMatrixForCasterBox(pCurFrustum->mLightProjMatrix, pCurFrustum->mLightViewMatrix, pCurFrustum, 20.f);
+					const float fFarPlaneOffset = 20.f;
+					AABB lsBounds = CShadowUtils::GetShadowMatrixForCasterBox(pCurFrustum->mLightProjMatrix, pCurFrustum->mLightViewMatrix, pCurFrustum, fFarPlaneOffset);
+
+					// Near / far as the projection has them. The shadow-gen pass and the mask both divide the clip z by fFarDist
+					// (linear depth); the 3D engine's sphere-based far plane lies before the projection's far plane, which only
+					// went unnoticed while the eye sat at the sun's real distance (ratio ~1). With the eye close to the box
+					// (InitShadowFrustum_OBJECT) receivers beyond it would get a depth > 1 and read as shadowed.
+					pCurFrustum->fNearDist = -lsBounds.max.z;
+					pCurFrustum->fFarDist = -lsBounds.min.z + fFarPlaneOffset;
 
 					// normalize filter filter kernel size to dimensions of light space bounding box
 					pCurFrustum->fWidthS *= pCurFrustum->nTextureWidth / (lsBounds.max.x - lsBounds.min.x);

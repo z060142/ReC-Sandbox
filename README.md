@@ -8,6 +8,20 @@ Everything is built as an extension of the engine's own systems (entity componen
 post-effect parameters, graphics-pipeline stages, shaders, editor plugins). Nothing here is a
 separate renderer or tool. With the camera's switches off, the engine renders exactly as stock.
 
+## This branch: CryMMD
+
+The `mmd` branch adds MikuMikuDance import and playback on top of `main`: PMX / PMD models, VMD
+dances, VPD poses, camera and light motions and music are imported in the Sandbox without the
+Resource Compiler, with secondary motion on the engine's own simulators, the MmdFlat and MmdShade
+shaders, the MMD Toon Light component and two editor panes (MMD Tool, MMD Material).
+
+- Start at `engine/Code/CryPlugins/CryMMD/README.md`; the guides are in the `docs` folder next to it.
+- The CMake option `PLUGIN_CRYMMD` (default ON) decides whether the plugin, the editor plugin and
+  the converter are built. The engine changes are always built.
+- The whole feature is the last patch of the series, `patches/0332-*`.
+- The same feature as a patch against stock CRYENGINE 5.7.1:
+  [CryMMDTool](https://github.com/z060142/CryMMDTool).
+
 ## What you get
 
 ### A physical camera
